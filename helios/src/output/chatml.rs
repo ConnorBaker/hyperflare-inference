@@ -938,6 +938,13 @@ mod tests {
                 &[("lookup", json!({"city":"Paris"}))],
             ),
             (
+                "<tool_call><function=lookup><parameter=city>Paris</parameter></tool_call></tool_call>",
+                crate::output::tagged::OutputStart::Content,
+                None,
+                Some("</tool_call>"),
+                &[("lookup", json!({"city":"Paris"}))],
+            ),
+            (
                 "<tool_call><function=lookup><parameter=city>Paris</parameter></tool_call><tool_call><function=lookup><parameter=city>Lyon</parameter></tool_call>",
                 crate::output::tagged::OutputStart::Content,
                 None,
@@ -1066,6 +1073,30 @@ mod tests {
                 "{strict_missing:?}"
             );
         }
+        // Direct ToolDialect::parse / parse_eos and OutputStart::ToolBody enforce closing rules.
+        assert_eq!(
+            FunctionTags::<true>::parse(
+                "<function=lookup><parameter=city>Paris</parameter></function>",
+                &config().tools,
+            )
+            .unwrap(),
+            vec![("lookup".into(), r#"{"city":"Paris"}"#.into())]
+        );
+        assert!(
+            FunctionTags::<true>::parse(
+                "<function=lookup><parameter=city>Paris</parameter>",
+                &config().tools,
+            )
+            .is_err()
+        );
+        assert!(FunctionTags::<true>::parse_eos("<function=lookup>", &config().tools).is_err());
+        let mut tool_body = ChatMlOutput::new(OutputConfig {
+            start: crate::output::tagged::OutputStart::ToolBody,
+            ..config()
+        });
+        tool_body.push(Input::Text("<function=lookup>")).unwrap();
+        assert!(tool_body.finish(Termination::Eos).is_err());
+
         // Non-EOS termination causes always omit unclosed calls.
         for cause in [
             Termination::OutputLimit,
@@ -1084,5 +1115,75 @@ mod tests {
                 .unwrap();
             assert!(parser.finish(cause).unwrap().is_empty(), "{cause:?}");
         }
+    }
+
+    #[test]
+    fn starts_call_is_prefix_monotonic_and_possible_parameter_start_covers_all_prefixes() {
+        // Every whitespace-padded `< parameter = name >` prefix before `>` must keep
+        // `possible_parameter_start` true so streaming never misclassifies it as prose.
+        for sp1 in ["", " ", "\n\t"] {
+            for sp2 in ["", " ", "\n"] {
+                for sp3 in ["", " ", "\t"] {
+                    for name in ["k", "city", "α_1"] {
+                        let full = format!("<{sp1}parameter{sp2}={sp3}{name}>");
+                        assert_eq!(parameter_start(&full), Some((name, "")), "{full:?}");
+                        for (at, _) in full.char_indices() {
+                            if at == 0 {
+                                continue;
+                            }
+                            let prefix = &full[..at];
+                            assert!(parameter_start(prefix).is_none(), "{prefix:?}");
+                            assert!(possible_parameter_start(prefix), "{prefix:?}");
+                        }
+                    }
+                }
+            }
+        }
+        // Exhaustively check prefix monotonicity of `FunctionTags::starts_call` across
+        // `<tool_call>` and bare `<function=` openers and every UTF-8 prefix boundary.
+        const TOKENS: [&str; 10] = [
+            "<function=",
+            "f",
+            ">",
+            " ",
+            "\n",
+            "<parameter=",
+            "< param",
+            "</function>",
+            "ized>",
+            "α",
+        ];
+        let (mut saw_true, mut saw_false, mut saw_none) = (false, false, false);
+        for opener in ["<tool_call>", "<function="] {
+            for &a in &TOKENS {
+                for &b in &TOKENS {
+                    for &c in &TOKENS {
+                        let full = format!("{opener}{a}{b}{c}");
+                        let mut prev: Option<bool> = None;
+                        for (at, _) in full.char_indices().chain([(full.len(), '\0')]) {
+                            if at < opener.len() {
+                                continue;
+                            }
+                            let prefix = &full[..at];
+                            let decision = FunctionTags::<true>::starts_call(prefix);
+                            match decision {
+                                Some(true) => saw_true = true,
+                                Some(false) => saw_false = true,
+                                None => saw_none = true,
+                            }
+                            if let Some(settled) = prev {
+                                assert_eq!(
+                                    decision,
+                                    Some(settled),
+                                    "non-monotonic starts_call transition on {full:?} at {at} ({prefix:?})"
+                                );
+                            }
+                            prev = prev.or(decision);
+                        }
+                    }
+                }
+            }
+        }
+        assert!(saw_true && saw_false && saw_none);
     }
 }

@@ -221,27 +221,67 @@ pub struct TaggedTools<D: ToolDialect> {
     tools: Arc<[Value]>,
     index: usize,
 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum EosDecision {
+    Omit,
+    Reject,
+    ParseEos,
+}
+
+fn select_candidate(
+    outer: Option<usize>,
+    outer_len: usize,
+    inner: Option<usize>,
+    inner_len: usize,
+) -> Option<(usize, usize, bool)> {
+    let mut candidate = outer.map(|at| (at, at + outer_len, true));
+    if let Some(at) = inner
+        && candidate.is_none_or(|(end, _, _)| at < end)
+    {
+        candidate = Some((at + inner_len, at + inner_len, false));
+    }
+    candidate
+}
+
 impl<D: ToolDialect> TaggedTools<D> {
+    fn eos_decision(&self, cause: Termination) -> EosDecision {
+        if matches!(
+            cause,
+            Termination::Cancelled
+                | Termination::ExecutionError
+                | Termination::UserStop
+                | Termination::OutputLimit
+        ) {
+            EosDecision::Omit
+        } else if !self.confirmed || self.in_json_string {
+            EosDecision::Reject
+        } else {
+            EosDecision::ParseEos
+        }
+    }
     fn emit_calls(&self, calls: Vec<(String, String)>) -> Vec<Event> {
-        calls
-            .into_iter()
-            .enumerate()
-            .flat_map(|(offset, (name, arguments))| {
-                let index = self.index + offset;
-                [
-                    Event::ToolBegin {
-                        index,
-                        name,
-                        id: None,
-                    },
-                    Event::ToolArguments {
-                        index,
-                        text: arguments,
-                    },
-                    Event::ToolEnd { index },
-                ]
-            })
-            .collect()
+        let mut events = Vec::with_capacity(calls.len() * 3);
+        for (offset, (name, arguments)) in calls.into_iter().enumerate() {
+            let index = self.index + offset;
+            events.push(Event::ToolBegin {
+                index,
+                name,
+                id: None,
+            });
+            events.push(Event::ToolArguments {
+                index,
+                text: arguments,
+            });
+            events.push(Event::ToolEnd { index });
+        }
+        events
+    }
+    fn incomplete_error() -> crate::Error {
+        let mut message = String::with_capacity(21 + D::NAME.len());
+        message.push_str("incomplete ");
+        message.push_str(D::NAME);
+        message.push_str(" tool call");
+        message.into()
     }
 }
 impl<D: ToolDialect> ToolCallParser for TaggedTools<D> {
@@ -272,16 +312,13 @@ impl<D: ToolDialect> ToolCallParser for TaggedTools<D> {
                 }
             }
             let tail = &self.buffer[self.search_from..];
-            let mut candidate = tail
-                .find(D::CLOSE)
-                .map(|at| (at, at + D::CLOSE.len(), true));
-            if let Some((_, close)) = D::FUNCTION
-                && let Some(at) = tail.find(close)
-                && candidate.is_none_or(|(end, _, _)| at < end)
-            {
-                candidate = Some((at + close.len(), at + close.len(), false));
-            }
-            let Some((end, consumed, outer_closed)) = candidate else {
+            let (inner, inner_len) = match D::FUNCTION {
+                Some((_, close)) => (tail.find(close), close.len()),
+                None => (None, 0),
+            };
+            let Some((end, consumed, outer_closed)) =
+                select_candidate(tail.find(D::CLOSE), D::CLOSE.len(), inner, inner_len)
+            else {
                 return Ok(Progress::default());
             };
             let end = self.search_from + end;
@@ -300,25 +337,19 @@ impl<D: ToolDialect> ToolCallParser for TaggedTools<D> {
         })
     }
     fn finish(&mut self, cause: Termination) -> Result<Vec<Event>> {
-        if matches!(
-            cause,
-            Termination::Cancelled
-                | Termination::ExecutionError
-                | Termination::UserStop
-                | Termination::OutputLimit
-        ) {
-            self.buffer.clear();
-            return Ok(vec![]);
-        }
+        let decision = self.eos_decision(cause);
         let body = std::mem::take(&mut self.buffer);
         self.search_from = 0;
-        let in_json_string = std::mem::replace(&mut self.in_json_string, false);
+        self.in_json_string = false;
         self.escaped = false;
-        if !self.confirmed || in_json_string {
-            return Err(format!("incomplete {} tool call", D::NAME).into());
+        match decision {
+            EosDecision::Omit => Ok(vec![]),
+            EosDecision::Reject => Err(Self::incomplete_error()),
+            EosDecision::ParseEos => {
+                let calls = D::parse_eos(&body, &self.tools)?;
+                Ok(self.emit_calls(calls))
+            }
         }
-        let calls = D::parse_eos(&body, &self.tools)?;
-        Ok(self.emit_calls(calls))
     }
 }
 
@@ -822,19 +853,18 @@ impl<D: ToolDialect> TaggedOutput<D> {
 }
 
 fn partial_marker(text: &str, markers: &[&str]) -> usize {
-    markers
-        .iter()
-        .flat_map(|marker| {
-            marker
-                .char_indices()
-                .map(|(index, _)| index)
-                .filter(|index| *index > 0)
-                .rev()
-                .filter(|length| text.ends_with(&marker[..*length]))
-                .take(1)
-        })
-        .max()
-        .unwrap_or(0)
+    let mut best = 0;
+    for marker in markers {
+        let mut len = text.len().min(marker.len().saturating_sub(1));
+        while len > best {
+            if marker.is_char_boundary(len) && text.ends_with(&marker[..len]) {
+                best = len;
+                break;
+            }
+            len -= 1;
+        }
+    }
+    best
 }
 
 /// Insertion-ordered argument map that preserves raw JSON tokens.
@@ -1001,4 +1031,82 @@ fn declared_value(raw: &str, schema: Option<&Value>) -> Result<Option<Value>> {
         }
     }
     Ok(None)
+}
+
+#[cfg(kani)]
+mod kani_proofs;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct MultiCallDialect;
+    impl ToolDialect for MultiCallDialect {
+        const NAME: &'static str = "multi";
+        const TRIM_NEWLINES: bool = false;
+        const OPEN: &'static str = "<T>";
+        const CLOSE: &'static str = "</T>";
+        fn parse(body: &str, _tools: &[Value]) -> Result<Vec<(String, String)>> {
+            Ok(body
+                .split(',')
+                .map(|name| (name.to_owned(), "{}".to_owned()))
+                .collect())
+        }
+        fn parse_eos(body: &str, tools: &[Value]) -> Result<Vec<(String, String)>> {
+            Self::parse(body, tools)
+        }
+        fn starts_call(text: &str) -> Option<bool> {
+            let rest = text.strip_prefix(Self::OPEN).unwrap_or(text);
+            if rest.is_empty() || rest == "maybe" {
+                None
+            } else {
+                Some(true)
+            }
+        }
+    }
+
+    #[test]
+    fn emit_calls_and_finish_track_call_indices_and_reject_unconfirmed_or_json_string() {
+        let mut parser = TaggedOutput::<MultiCallDialect>::new(OutputConfig {
+            structured: false,
+            start: OutputStart::Content,
+            tools: vec![serde_json::json!({"function": {"name": "a"}})],
+        });
+        let first = parser.push(Input::Text("<T>a</T><T>b,c")).unwrap();
+        assert_eq!(parser.calls, 1);
+        assert!(matches!(first[0], Event::ToolBegin { index: 0, .. }));
+        let rest = parser.finish(Termination::Eos).unwrap();
+        assert_eq!(parser.calls, 3);
+        let indices: Vec<_> = rest
+            .iter()
+            .filter_map(|e| match e {
+                Event::ToolBegin { index, .. } => Some(*index),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(indices, vec![1, 2]);
+
+        // Unconfirmed opener promoted at finish is rejected even if parse_eos would succeed.
+        let mut undecided = TaggedOutput::<MultiCallDialect>::new(OutputConfig {
+            structured: false,
+            start: OutputStart::Content,
+            tools: vec![serde_json::json!({"function": {"name": "maybe"}})],
+        });
+        assert!(undecided.push(Input::Text("<T>maybe")).unwrap().is_empty());
+        assert!(undecided.finish(Termination::Eos).is_err());
+
+        // Unfinished JSON string inside TaggedTools is rejected at EOS even if confirmed.
+        let mut tools = TaggedTools::<MultiCallDialect> {
+            dialect: std::marker::PhantomData,
+            buffer: "a".into(),
+            search_from: 0,
+            in_json_string: true,
+            escaped: false,
+            confirmed: true,
+            outer_closed: false,
+            tools: Arc::from([]),
+            index: 0,
+        };
+        assert!(tools.finish(Termination::Eos).is_err());
+    }
 }

@@ -386,6 +386,9 @@ mod tests {
 
     #[test]
     fn absent_parsers_preserve_plain_and_structured_content() {
+        use super::super::tagged::ToolDialect;
+        assert!(PlainText::parse("body", &[]).is_err());
+        assert!(PlainText::parse_eos("body", &[]).is_err());
         for structured in [false, true] {
             let text = "{\"literal\":\"<think>content</think><tool_call>\"}";
             assert_eq!(

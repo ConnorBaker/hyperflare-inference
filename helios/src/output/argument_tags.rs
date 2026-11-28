@@ -539,6 +539,8 @@ mod tests {
             "run",
             "run<arg",
             "bad name<arg_key>text</arg_key><arg_value>x</arg_value>",
+            "bad<name<arg_key>text</arg_key><arg_value>x</arg_value>",
+            "bad>name<arg_key>text</arg_key><arg_value>x</arg_value>",
         ] {
             let mut parser = ArgumentTagOutput::new(OutputConfig {
                 start: crate::output::tagged::OutputStart::ToolBody,
@@ -610,5 +612,65 @@ mod tests {
                 .unwrap();
             assert!(parser.finish(cause).unwrap().is_empty(), "{cause:?}");
         }
+    }
+
+    #[test]
+    fn starts_call_is_prefix_monotonic_and_never_confirms_bare_names() {
+        const TOKENS: [&str; 10] = [
+            "run",
+            " ",
+            "\n",
+            "<arg_key>",
+            "</tool_call>",
+            "<arg",
+            "</tool",
+            "<",
+            ">",
+            "α",
+        ];
+        // Exhaustively check all 1..=3 token sequences after `<tool_call>` at every
+        // UTF-8 prefix/extension boundary pair.
+        let mut samples = Vec::new();
+        for &a in &TOKENS {
+            samples.push(format!("<tool_call>{a}"));
+            for &b in &TOKENS {
+                samples.push(format!("<tool_call>{a}{b}"));
+                for &c in &TOKENS {
+                    samples.push(format!("<tool_call>{a}{b}{c}"));
+                }
+            }
+        }
+        let (mut saw_true, mut saw_false, mut saw_none) = (false, false, false);
+        for full in &samples {
+            let mut prev: Option<bool> = None;
+            for (at, _) in full.char_indices().chain([(full.len(), '\0')]) {
+                if at < ArgumentTags::OPEN.len() {
+                    continue;
+                }
+                let prefix = &full[..at];
+                let decision = ArgumentTags::starts_call(prefix);
+                match decision {
+                    Some(true) => saw_true = true,
+                    Some(false) => saw_false = true,
+                    None => saw_none = true,
+                }
+                if let Some(settled) = prev {
+                    assert_eq!(
+                        decision,
+                        Some(settled),
+                        "non-monotonic starts_call transition on {full:?} at {at} ({prefix:?})"
+                    );
+                }
+                if !prefix.contains("<arg_key>") && !prefix.contains("</tool_call>") {
+                    assert_ne!(
+                        decision,
+                        Some(true),
+                        "confirmed without delimiter on {prefix:?}"
+                    );
+                }
+                prev = prev.or(decision);
+            }
+        }
+        assert!(saw_true && saw_false && saw_none);
     }
 }
