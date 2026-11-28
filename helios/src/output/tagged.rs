@@ -40,6 +40,9 @@ pub trait ToolDialect {
     fn parse_candidate(body: &str, tools: &[Value]) -> Result<Option<Vec<(String, String)>>> {
         Self::parse(body, tools).map(Some)
     }
+    /// Parse an unclosed call body at natural end-of-sequence (`Termination::Eos`).
+    /// Accepts only structurally complete, self-delimited, non-strict calls.
+    fn parse_eos(body: &str, tools: &[Value]) -> Result<Vec<(String, String)>>;
     /// Whether text beginning with `OPEN` or the function opener starts a call
     /// rather than mentioning the tag in prose; `None` until more text decides.
     fn starts_call(_text: &str) -> Option<bool> {
@@ -213,8 +216,33 @@ pub struct TaggedTools<D: ToolDialect> {
     search_from: usize,
     in_json_string: bool,
     escaped: bool,
+    confirmed: bool,
+    outer_closed: bool,
     tools: Arc<[Value]>,
     index: usize,
+}
+impl<D: ToolDialect> TaggedTools<D> {
+    fn emit_calls(&self, calls: Vec<(String, String)>) -> Vec<Event> {
+        calls
+            .into_iter()
+            .enumerate()
+            .flat_map(|(offset, (name, arguments))| {
+                let index = self.index + offset;
+                [
+                    Event::ToolBegin {
+                        index,
+                        name,
+                        id: None,
+                    },
+                    Event::ToolArguments {
+                        index,
+                        text: arguments,
+                    },
+                    Event::ToolEnd { index },
+                ]
+            })
+            .collect()
+    }
 }
 impl<D: ToolDialect> ToolCallParser for TaggedTools<D> {
     fn push(&mut self, input: Input<'_>) -> Result<Progress> {
@@ -244,14 +272,16 @@ impl<D: ToolDialect> ToolCallParser for TaggedTools<D> {
                 }
             }
             let tail = &self.buffer[self.search_from..];
-            let mut candidate = tail.find(D::CLOSE).map(|at| (at, at + D::CLOSE.len()));
+            let mut candidate = tail
+                .find(D::CLOSE)
+                .map(|at| (at, at + D::CLOSE.len(), true));
             if let Some((_, close)) = D::FUNCTION
                 && let Some(at) = tail.find(close)
-                && candidate.is_none_or(|(end, _)| at < end)
+                && candidate.is_none_or(|(end, _, _)| at < end)
             {
-                candidate = Some((at + close.len(), at + close.len()));
+                candidate = Some((at + close.len(), at + close.len(), false));
             }
-            let Some((end, consumed)) = candidate else {
+            let Some((end, consumed, outer_closed)) = candidate else {
                 return Ok(Progress::default());
             };
             let end = self.search_from + end;
@@ -259,31 +289,13 @@ impl<D: ToolDialect> ToolCallParser for TaggedTools<D> {
             if let Some(calls) = D::parse_candidate(&self.buffer[..end], &self.tools)? {
                 self.buffer.drain(..self.search_from);
                 self.search_from = 0;
+                self.outer_closed = outer_closed;
                 break calls;
             }
             self.in_json_string = true;
         };
-        let events = calls
-            .into_iter()
-            .enumerate()
-            .flat_map(|(offset, (name, arguments))| {
-                let index = self.index + offset;
-                [
-                    Event::ToolBegin {
-                        index,
-                        name,
-                        id: None,
-                    },
-                    Event::ToolArguments {
-                        index,
-                        text: arguments,
-                    },
-                    Event::ToolEnd { index },
-                ]
-            })
-            .collect();
         Ok(Progress {
-            events,
+            events: self.emit_calls(calls),
             remainder: Some(std::mem::take(&mut self.buffer)),
         })
     }
@@ -298,7 +310,15 @@ impl<D: ToolDialect> ToolCallParser for TaggedTools<D> {
             self.buffer.clear();
             return Ok(vec![]);
         }
-        Err(format!("incomplete {} tool call", D::NAME).into())
+        let body = std::mem::take(&mut self.buffer);
+        self.search_from = 0;
+        let in_json_string = std::mem::replace(&mut self.in_json_string, false);
+        self.escaped = false;
+        if !self.confirmed || in_json_string {
+            return Err(format!("incomplete {} tool call", D::NAME).into());
+        }
+        let calls = D::parse_eos(&body, &self.tools)?;
+        Ok(self.emit_calls(calls))
     }
 }
 
@@ -408,6 +428,8 @@ impl<D: ToolDialect> ModelOutput for TaggedOutput<D> {
                 search_from: 0,
                 in_json_string: false,
                 escaped: false,
+                confirmed: true,
+                outer_closed: false,
                 tools: definitions,
                 index: 0,
             }),
@@ -497,7 +519,14 @@ impl<D: ToolDialect> ModelOutput for TaggedOutput<D> {
         let mut output = self.push(Input::Text(""))?;
         match self.mode {
             Mode::Reasoning => output.extend(self.reasoning.finish(cause)?),
-            Mode::Tool => output.extend(self.tool.as_mut().unwrap().finish(cause)?),
+            Mode::Tool => {
+                let events = self.tool.as_mut().unwrap().finish(cause)?;
+                self.calls += events
+                    .iter()
+                    .filter(|event| matches!(event, Event::ToolBegin { .. }))
+                    .count();
+                output.extend(events);
+            }
             _ => {
                 let start = self.received - self.buffer.len();
                 let text = std::mem::take(&mut self.buffer);
@@ -561,8 +590,10 @@ impl<D: ToolDialect> TaggedOutput<D> {
                     if reasoning {
                         self.trim_newlines = if self.reasoning.trim_wrap { 2 } else { 0 };
                     } else {
+                        let outer_closed =
+                            self.tool.as_ref().is_some_and(|tool| tool.outer_closed);
                         self.tool = None;
-                        self.outer_tool_pending = D::FUNCTION.is_some();
+                        self.outer_tool_pending = D::FUNCTION.is_some() && !outer_closed;
                     }
                 }
                 Mode::Content => {
@@ -664,6 +695,7 @@ impl<D: ToolDialect> TaggedOutput<D> {
                         .flatten()
                         .map(|at| (at, false));
                     let mut bare_function = false;
+                    let mut confirmed = true;
                     let mut undecided = None;
                     if !self.tools.is_empty() {
                         let mut openers: Vec<_> = self
@@ -683,9 +715,10 @@ impl<D: ToolDialect> TaggedOutput<D> {
                             match D::starts_call(&self.buffer[at..]) {
                                 Some(false) => continue,
                                 None if !self.finishing => undecided = Some(at),
-                                _ => {
+                                decision => {
                                     marker = Some((at, true));
                                     bare_function = opener != D::OPEN;
+                                    confirmed = decision == Some(true);
                                 }
                             }
                             break;
@@ -724,6 +757,8 @@ impl<D: ToolDialect> TaggedOutput<D> {
                                 search_from: 0,
                                 in_json_string: false,
                                 escaped: false,
+                                confirmed,
+                                outer_closed: false,
                                 tools: self.tools.clone(),
                                 index: self.calls,
                             });
@@ -808,6 +843,9 @@ pub(super) struct RawArguments(Vec<(String, Box<serde_json::value::RawValue>)>);
 impl RawArguments {
     pub(super) fn new() -> Self {
         Self(Vec::new())
+    }
+    pub(super) fn is_empty(&self) -> bool {
+        self.0.is_empty()
     }
     pub(super) fn contains_key(&self, key: &str) -> bool {
         self.0.iter().any(|(k, _)| k == key)
