@@ -56,10 +56,6 @@ pub struct ReasoningCut {
 }
 
 impl Prompt {
-    fn has_host_stops(&self) -> bool {
-        !self.stop_sequences.is_empty() || !self.stop_strings.is_empty()
-    }
-
     fn output_event_capacity(&self, minimum: usize, observed: bool) -> Result<usize> {
         // Each generated token produces at most one presentation event and one
         // optional observation. A reasoning cut's forced token is part of `after`.
@@ -251,7 +247,6 @@ impl Incoming {
             conditioning: self.prompt.conditioning.clone(),
             max_new_tokens: self.prompt.max_new_tokens,
             grammar_constrained: self.prompt.grammar.is_some(),
-            host_stops: self.prompt.has_host_stops(),
             prompt_logprobs: self.prompt_scored < self.prompt_score_end,
             growable_output: true,
         }
@@ -1791,6 +1786,10 @@ impl<'a> Worker<'a> {
                 }
             }
         }
+        let mut burst_counts = [0u32; crate::execution::REQUEST_LANES];
+        for token in &generated {
+            burst_counts[token.request.slot as usize] += 1;
+        }
         let mut stopped = Vec::new();
         let mut positions = [0usize; crate::execution::REQUEST_LANES];
         for token in generated {
@@ -1867,6 +1866,7 @@ impl<'a> Worker<'a> {
                 if stop {
                     self.metrics.completed.fetch_add(1, Ordering::Relaxed);
                     let live = self.scheduler.request(token.request)?;
+                    let skipped = burst_counts[slot].saturating_sub(positions[slot] as u32);
                     request
                         .incoming
                         .emit(GenerationEvent::Finished {
@@ -1875,7 +1875,7 @@ impl<'a> Worker<'a> {
                                 .prompt_tokens
                                 .unwrap_or(live.prompt_tokens),
                             generated_tokens: request.carried.generated_tokens
-                                + live.generated_tokens,
+                                + live.generated_tokens.saturating_sub(skipped),
                             reused_prompt_tokens: request
                                 .carried
                                 .reused_prompt_tokens
@@ -2183,7 +2183,7 @@ impl<'a> Worker<'a> {
                     continue;
                 }
                 let proposal = prepare_copy_proposal(
-                    self.scheduler.history_proposal(live.tokens(), if live.host_stops() { 0 } else { copy_capacity }),
+                    self.scheduler.history_proposal(live.tokens(), copy_capacity),
                     live.consumed_tokens,
                     request.incoming.prompt.grammar.as_ref(),
                     &self.config.eos_token_ids,
@@ -3217,7 +3217,6 @@ mod tests {
             conditioning: vec![],
             max_new_tokens: 20,
             grammar_constrained,
-            host_stops: false,
             prompt_logprobs: false,
             growable_output: false,
         };
@@ -3482,7 +3481,6 @@ mod tests {
             conditioning: vec![],
             max_new_tokens: 10,
             grammar_constrained,
-            host_stops: false,
             prompt_logprobs: false,
             growable_output: false,
         }
@@ -3792,17 +3790,6 @@ mod tests {
     }
 
     #[test]
-    fn string_and_token_stops_both_require_the_host_stop_scheduler_barrier() {
-        let (mut incoming, _) = stream(4);
-        assert!(!incoming.prompt.has_host_stops());
-        incoming.prompt.stop_strings.push("END".into());
-        assert!(incoming.prompt.has_host_stops());
-        incoming.prompt.stop_strings.clear();
-        incoming.prompt.stop_sequences.push(vec![1, 2]);
-        assert!(incoming.prompt.has_host_stops());
-    }
-
-    #[test]
     fn worker_string_stop_keeps_raw_final_token_and_suppresses_subtoken_suffix() {
         let frontend = super::super::stops::string_tests::frontend();
         let (mut incoming, mut generation) = stream(16);
@@ -4011,7 +3998,6 @@ mod tests {
             conditioning: vec![],
             max_new_tokens: 10,
             grammar_constrained: false,
-            host_stops: false,
             prompt_logprobs: false,
             growable_output: false,
         };
