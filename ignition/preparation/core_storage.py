@@ -365,7 +365,7 @@ class CoreStorage:
     def device_allocate(self, name, shape, dtype, *, group, maximum, units=None):
         """Map a prefix of a stable virtual range for runtime-sized storage."""
         import torch
-        from b12x.sequence._shared.disk_table import _tensor_from_pointer
+        from b12x.sequence import tensor_from_pointer as _tensor_from_pointer
 
         units = shape[0] if units is None else units
         unit_bytes = math.prod(shape[1:]) * dtype.itemsize
@@ -433,7 +433,7 @@ class HostRegion:
         """`lock`, for a unified-memory GPU, keeps the region resident: registering host memory there
         does not pin it, and a swapped-out page turns each GPU access into a fault."""
         import torch
-        from b12x.sequence._shared.disk_table import _tensor_from_pointer
+        from b12x.sequence import tensor_from_pointer as _tensor_from_pointer
 
         self.cuda, self.address, self.extent = cuda, address, extent
         self.nbytes = math.prod(shape) * dtype.itemsize
@@ -491,7 +491,7 @@ class WindowsHostRegion:
 
     def __init__(self, cuda, address, extent, shape, dtype, device, *, lock=False):
         import torch
-        from b12x.sequence._shared.disk_table import _tensor_from_pointer
+        from b12x.sequence import tensor_from_pointer as _tensor_from_pointer
 
         self.cuda, self.address = cuda, address
         self.nbytes = math.prod(shape) * dtype.itemsize
