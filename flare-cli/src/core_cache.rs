@@ -231,16 +231,22 @@ impl Drop for Pinned {
     }
 }
 
+/// Managed `helios::core::cache::Root` top-level directories that flat cache eviction must never
+/// remove even if a caller points `evict` at a shared cache root.
+const HELIOS_CACHE_DIRS: &[&str] = &[
+    "blobs", "models", "refs", "sources", "origins", "staging", "locks",
+];
+
 /// Remove a kind directory's units that nothing pins, leaving transfers in progress.
 pub fn evict(directory: &Path, pins: &Pins) -> Result<Vec<PathBuf>, Failure> {
     let pins = pins.lock().unwrap();
     let mut removed = Vec::new();
     for entry in fs::read_dir(directory)? {
         let path = entry?.path();
-        let hidden = path
-            .file_name()
-            .is_none_or(|name| name.to_string_lossy().starts_with('.'));
-        if !hidden && !pins.contains_key(&path) {
+        let name = path.file_name().and_then(|name| name.to_str());
+        let hidden = name.is_none_or(|name| name.starts_with('.'));
+        let managed = name.is_some_and(|name| HELIOS_CACHE_DIRS.contains(&name));
+        if !hidden && !managed && !pins.contains_key(&path) {
             let Some(_lease) = Lease::evict(&path)? else {
                 continue;
             };
@@ -1924,5 +1930,30 @@ mod entry_path_tests {
         assert!(entry(cache, "cores", "../escape/file").is_err());
         assert!(entry(cache, "bin", "nested/tool").is_err());
         assert!(entry(cache, "bin", "tool").is_ok());
+    }
+
+    #[test]
+    fn evict_never_removes_managed_helios_cache_subdirectories() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("cores");
+        fs::create_dir_all(&root).unwrap();
+        for managed in HELIOS_CACHE_DIRS {
+            let dir = root.join(managed);
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(dir.join("sentinel"), b"keep").unwrap();
+        }
+        let stale = root.join("old-export-123");
+        fs::create_dir_all(&stale).unwrap();
+        fs::write(stale.join("model.safetensors"), b"stale").unwrap();
+
+        let removed = evict(&root, &Pins::default()).unwrap();
+        assert_eq!(removed, vec![stale.clone()]);
+        assert!(!stale.exists());
+        for managed in HELIOS_CACHE_DIRS {
+            assert!(
+                root.join(managed).join("sentinel").is_file(),
+                "managed directory {managed} must survive evict"
+            );
+        }
     }
 }

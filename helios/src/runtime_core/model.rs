@@ -271,9 +271,11 @@ impl NativeModel {
                 Self::load_agreeing(authorized, devices, options, progress, agree)
             },
             super::ModelCore::Payload(payload) => unsafe {
+                let loadable = payload.is_loadable();
                 Self::load_agreeing(
                     AuthorizedCore {
                         kind: AuthorizedKind::Payload(payload),
+                        loadable,
                     },
                     devices,
                     options,
@@ -295,6 +297,7 @@ impl NativeModel {
         progress: &StartupProgress,
         agree: &mut dyn CacheAgreement,
     ) -> Result<Self> {
+        authorized.require_loadable()?;
         let device_labels = options.device_labels.as_deref().unwrap_or(devices);
         if device_labels.len() != devices.len() {
             return Err(invalid("GPU label count must match selected devices"));

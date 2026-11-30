@@ -137,6 +137,9 @@ fn run() -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
                     &agent_args.listen,
                     orbit::store::AgentDir::new(orbit::store::AgentDir::default_root()),
                     orbit::cache::default_root(),
+                    agent_args
+                        .core_cache
+                        .unwrap_or_else(|| cache_support::default_core_root(&home)),
                     configuration
                         .hub_cache(&home)
                         .unwrap_or_else(|| cache_support::hub_cache_default(&home)),
@@ -145,7 +148,13 @@ fn run() -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
                     join_code,
                     accept_first,
                     listen,
-                }) => orbit::agent::install(&listen, join_code.as_deref(), accept_first),
+                    core_cache,
+                }) => orbit::agent::install(
+                    &listen,
+                    join_code.as_deref(),
+                    accept_first,
+                    core_cache.as_deref(),
+                ),
                 Some(cli::AgentCommand::Pair {
                     hosts,
                     code,
@@ -439,7 +448,11 @@ fn load_core(
         let entry = hub::download(
             text,
             &hub_options,
-            args.gpus.len(),
+            if !args.hosts.is_empty() {
+                args.hosts.len() + 1
+            } else {
+                args.gpus.len()
+            },
             &args.publisher_keys,
             args.trust_store.as_deref(),
             &[],

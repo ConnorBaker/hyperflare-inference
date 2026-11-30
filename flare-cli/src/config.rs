@@ -135,6 +135,9 @@ impl Configuration {
                     _ => {}
                 }
             }
+            cli::Command::Agent(args) => {
+                args.core_cache.get_or_insert(cache);
+            }
             cli::Command::Orbit(args) => match &mut args.command {
                 cli::OrbitCommand::Run(run) => {
                     run.serving.hub.core_cache.get_or_insert(cache);
@@ -754,5 +757,59 @@ namespace = "publisher"
         for invalid in ["on", "0", "-1s", "NaN", "2d"] {
             assert!(Configuration::parse(&format!("[prefix_cache]\nmax_age='{invalid}'")).is_err());
         }
+    }
+
+    #[test]
+    fn agent_core_cache_uses_config_and_flag_override_and_orbit_omits_roce_from_serving() {
+        let home = Path::new("/home/test-user");
+        let config = Configuration::parse("[paths]\ncore_cache = '/data/flare-cores'\n").unwrap();
+
+        let matches = cli::Cli::command()
+            .try_get_matches_from(["flare", "agent"])
+            .unwrap();
+        let mut parsed = cli::Cli::from_arg_matches(&matches).unwrap();
+        config.apply(&mut parsed, &matches, home).unwrap();
+        let cli::Command::Agent(agent) = parsed.command else {
+            panic!("expected agent command");
+        };
+        assert_eq!(agent.core_cache.as_deref(), Some(Path::new("/data/flare-cores")));
+
+        let matches = cli::Cli::command()
+            .try_get_matches_from(["flare", "agent", "--core-cache", "/override/cores"])
+            .unwrap();
+        let mut parsed = cli::Cli::from_arg_matches(&matches).unwrap();
+        config.apply(&mut parsed, &matches, home).unwrap();
+        let cli::Command::Agent(agent) = parsed.command else {
+            panic!("expected agent command");
+        };
+        assert_eq!(agent.core_cache.as_deref(), Some(Path::new("/override/cores")));
+
+        let matches = cli::Cli::command()
+            .try_get_matches_from([
+                "flare",
+                "orbit",
+                "run",
+                "model.safetensors",
+                "--roce-ring",
+                "--max-concurrency",
+                "8",
+            ])
+            .unwrap();
+        let parsed = cli::Cli::from_arg_matches(&matches).unwrap();
+        let cli::Command::Orbit(orbit) = parsed.command else {
+            panic!("expected orbit command");
+        };
+        let cli::OrbitCommand::Run(run) = orbit.command else {
+            panic!("expected orbit run");
+        };
+        let run_matches = matches
+            .subcommand_matches("orbit")
+            .unwrap()
+            .subcommand_matches("run")
+            .unwrap();
+        let options = run.rank_options(run_matches);
+        assert!(run.roce_ring);
+        assert!(!options.iter().any(|arg| arg == "--roce-ring" || arg == "--roce-chain"));
+        assert!(options.iter().any(|arg| arg == "--max-concurrency"));
     }
 }

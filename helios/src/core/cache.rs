@@ -2589,6 +2589,25 @@ impl Root {
         Ok(reference)
     }
 
+    /// List every valid source reference stored in this cache root.
+    pub fn source_refs(&self) -> Result<Vec<SourceRef>> {
+        let mut references = Vec::new();
+        for path in read_dir(&self.root.join("sources"))? {
+            let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+                continue;
+            };
+            if PayloadId::parse(name).is_err() {
+                continue;
+            }
+            if let Ok(Some(reference)) = Self::read_source_file(&path)
+                && PayloadId::of(reference.selector().as_bytes()).to_string() == name
+            {
+                references.push(reference);
+            }
+        }
+        Ok(references)
+    }
+
     /// Acquisition references retained by caches without a per-version origin record.
     pub fn entry_source_refs(&self, entry: &Entry) -> Result<Vec<SourceRef>> {
         let mut references = Vec::new();

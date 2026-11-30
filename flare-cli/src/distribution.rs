@@ -196,15 +196,28 @@ pub fn root(
             return Err("timed out waiting for serving ranks".into());
         }
         match listener.accept() {
-            Ok((mut socket, _)) => {
-                configure(&socket, IO_TIMEOUT)?;
-                let join: Join = read(&mut socket)?;
+            Ok((mut socket, peer_addr)) => {
+                if let Err(error) = configure(&socket, IO_TIMEOUT) {
+                    eprintln!("ignoring rendezvous probe from {peer_addr}: {error}");
+                    continue;
+                }
+                let join: Join = match read(&mut socket) {
+                    Ok(join) => join,
+                    Err(error) => {
+                        eprintln!("ignoring stray rendezvous connection from {peer_addr}: {error}");
+                        continue;
+                    }
+                };
                 if join.version != VERSION
                     || join.rank == 0
                     || join.rank >= world
                     || peers[join.rank].is_some()
                 {
-                    return Err("serving rank has an incompatible protocol, duplicate rank, or invalid rank".into());
+                    eprintln!(
+                        "ignoring unexpected rendezvous join from {peer_addr} (version {}, rank {})",
+                        join.version, join.rank
+                    );
+                    continue;
                 }
                 endpoints[join.rank] = join.endpoint;
                 configure(&socket, TIMEOUT)?;
@@ -627,15 +640,20 @@ fn entry_file_name(plan: &Plan, file: &FileSpec) -> String {
 
 /// Record the state a successful full verification covered. The marker is written beside the
 /// immutable entry and binds the signed envelope, the primary digest, and every file's identity.
-fn write_verified_marker(root: &Path, plan: &Plan, rank: usize) -> Result<(), Failure> {
+pub(crate) fn write_verified_marker_for(
+    root: &Path,
+    envelope: [u8; 32],
+    export: &str,
+    rank: usize,
+    file_names: &[String],
+) -> Result<(), Failure> {
     let primary_sha256 = hex_bytes(&sha256_file(&root.join("model.safetensors"))?);
-    let mut files = Vec::with_capacity(plan.files.len());
-    for file in &plan.files {
-        let name = entry_file_name(plan, file);
-        let metadata = fs::metadata(root.join(&name)).map_err(|e| e.to_string())?;
+    let mut files = Vec::with_capacity(file_names.len());
+    for name in file_names {
+        let metadata = fs::metadata(root.join(name)).map_err(|e| e.to_string())?;
         let (inode, device) = inode_device(&metadata);
         files.push(VerifiedFile {
-            name,
+            name: name.clone(),
             size: metadata.len(),
             modified_ns: modified_ns(&metadata),
             changed_ns: changed_ns(&metadata),
@@ -645,8 +663,8 @@ fn write_verified_marker(root: &Path, plan: &Plan, rank: usize) -> Result<(), Fa
     }
     let marker = VerifiedMarker {
         version: 2,
-        envelope: hex_bytes(&plan.expected_envelope),
-        export: plan.export.clone(),
+        envelope: hex_bytes(&envelope),
+        export: export.to_owned(),
         rank,
         primary_sha256,
         files,
@@ -670,6 +688,15 @@ fn write_verified_marker(root: &Path, plan: &Plan, rank: usize) -> Result<(), Fa
         fs::set_permissions(&marker_path, permissions).map_err(|e| e.to_string())?;
     }
     Ok(())
+}
+
+fn write_verified_marker(root: &Path, plan: &Plan, rank: usize) -> Result<(), Failure> {
+    let names: Vec<String> = plan
+        .files
+        .iter()
+        .map(|file| entry_file_name(plan, file))
+        .collect();
+    write_verified_marker_for(root, plan.expected_envelope, &plan.export, rank, &names)
 }
 
 /// True when the entry still matches the state its last full verification covered.
@@ -828,6 +855,7 @@ fn receive_rank(
                     fs::rename(&source, &destination).map_err(|e| e.to_string())?;
                 }
                 let _ = fs::remove_dir_all(staging_dir.join("cores"));
+                let _ = fs::remove_dir_all(staging_dir.join("blobs"));
                 let path = staging_dir.join("model.safetensors");
                 let verify = progress.phase("Verify rank core", Some(plan_bytes(plan)));
                 verify_plan(&path, plan, rank, Some(&verify))?;
