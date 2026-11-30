@@ -1412,22 +1412,69 @@ fn long_prefill_and_low_acceptance_decode_both_make_progress() {
 }
 
 #[test]
-fn prefill_frames_drain_even_when_the_next_request_is_independent() {
+fn nonterminal_prefill_frames_pipeline_two_deep_and_terminal_chunks_drain() {
     let mut s = interactive_engine(2, false);
-    add(&mut s, 1, 32768, 128);
-    add(&mut s, 2, 32768, 128);
+    let h1 = add(&mut s, 1, 32768, 128);
+    let h2 = add(&mut s, 2, 32768, 128);
     step(&mut s, 0);
     let first = s.plan().unwrap();
     assert_eq!((first.kind, first.token_capacity), (GraphKind::Prefill, 4096));
-    let fence = Fence(s.submitted.0 + 1);
-    s.commit(&first, fence).unwrap();
-    assert!(s.plan().is_none());
+    assert!(!s.plan_requires_feedback(&first));
+    let fence1 = Fence(s.submitted.0 + 1);
+    s.commit(&first, fence1).unwrap();
     assert!(first.estimated_duration_ns() > 10 * MS);
-    complete(&mut s, &first, fence, 0, false);
+
+    // Second nonterminal prefill pipelines into the second execution frame without draining.
     let second = s.plan().unwrap();
     assert_eq!((second.kind, second.token_capacity), (GraphKind::Prefill, 4096));
-    s.commit(&second, Fence(fence.0 + 1)).unwrap();
+    assert!(!s.plan_requires_feedback(&second));
+    if second.lanes[0].request == first.lanes[0].request {
+        assert_eq!(second.lanes[0].start_position, 4096);
+    }
+    let fence2 = Fence(fence1.0 + 1);
+    s.commit(&second, fence2).unwrap();
+    // Window of 2 frames is now full.
     assert!(s.plan().is_none());
+
+    // Completing frame 1 frees a slot immediately while frame 2 remains in flight.
+    complete(&mut s, &first, fence1, 0, false);
+    let third = s.plan().unwrap();
+    assert_eq!((third.kind, third.token_capacity), (GraphKind::Prefill, 4096));
+    complete(&mut s, &second, fence2, 0, false);
+    assert!(s.request(h1).is_ok() && s.request(h2).is_ok());
+
+    // A terminal prefill chunk reaching prompt_tokens still drains as a feedback barrier.
+    let mut term = interactive_engine(2, false);
+    let short = add(&mut term, 1, 4096, 128);
+    add(&mut term, 2, 32768, 128);
+    initialize(&mut term, short);
+    let terminal = term.plan().unwrap();
+    assert_eq!((terminal.kind, terminal.token_capacity), (GraphKind::Prefill, 4096));
+    assert_eq!(terminal.lanes[0].tokens, 4096);
+    assert!(term.plan_requires_feedback(&terminal));
+    let tfence = Fence(term.submitted.0 + 1);
+    term.commit(&terminal, tfence).unwrap();
+    assert!(term.plan().is_none());
+
+    // Single-request pipelining across consecutive nonterminal chunks + mid-flight cancellation.
+    let mut single = interactive_engine(1, false);
+    let solo = add(&mut single, 1, 16384, 64);
+    initialize(&mut single, solo);
+    let p1 = single.plan().unwrap();
+    assert_eq!((p1.kind, p1.lanes[0].start_position, p1.lanes[0].tokens), (GraphKind::Prefill, 0, 4096));
+    assert!(!single.plan_requires_feedback(&p1));
+    let f1 = Fence(single.submitted.0 + 1);
+    single.commit(&p1, f1).unwrap();
+    let p2 = single.plan().unwrap();
+    assert_eq!((p2.kind, p2.lanes[0].start_position, p2.lanes[0].tokens), (GraphKind::Prefill, 4096, 4096));
+    assert!(!single.plan_requires_feedback(&p2));
+    let f2 = Fence(f1.0 + 1);
+    single.commit(&p2, f2).unwrap();
+    assert!(single.plan().is_none());
+    single.cancel(solo).unwrap();
+    complete(&mut single, &p1, f1, 0, false);
+    complete(&mut single, &p2, f2, 0, false);
+    single.assert_idle().unwrap();
 }
 
 #[test]
@@ -1622,12 +1669,22 @@ fn delivery_reference_uses_batch_throughput_and_excludes_prefill_only_requests()
 #[test]
 fn snapshot_enabling_a_shared_decode_batch_competes_by_the_complete_sequence_cost() {
     let mut s = interactive_engine(16, true);
-    let handles: Vec<_> = (1..=16).map(|id| add(&mut s, id, 64, 4096)).collect();
+    let mut handles: Vec<_> = (1..=15).map(|id| add(&mut s, id, 64, 4096)).collect();
     for &h in &handles {
         for _ in 0..128 {
             s.request_mut(h).unwrap().acceptance.observe(0, 7, 7, true, None);
         }
     }
+    ready(&mut s, &handles);
+    let sixteenth = add(&mut s, 16, 64, 4096);
+    for _ in 0..128 {
+        s.request_mut(sixteenth)
+            .unwrap()
+            .acceptance
+            .observe(0, 7, 7, true, None);
+    }
+    handles.push(sixteenth);
+    let mut reached = false;
     for _ in 0..200 {
         let decoding = handles
             .iter()
@@ -1638,10 +1695,12 @@ fn snapshot_enabling_a_shared_decode_batch_competes_by_the_complete_sequence_cos
             .filter(|h| s.request(**h).unwrap().phase == RequestPhase::Snapshot)
             .count();
         if decoding == 15 && copying == 1 {
+            reached = true;
             break;
         }
         step(&mut s, 7);
     }
+    assert!(reached, "expected 15 decoding and 1 copying request");
     let plan = s.plan().unwrap();
     assert_eq!(plan.kind, GraphKind::Snapshot);
     assert_eq!(plan.lanes.len(), 1);
@@ -1848,6 +1907,7 @@ fn throughput_only(s: &mut RequestScheduler) {
         token_fairness: 0.0,
         delivery_fairness: 0.0,
         decode_age_price: 0.0,
+        coalescing_horizon_tokens: 0.0,
         ..Default::default()
     })
     .unwrap();
@@ -6610,4 +6670,153 @@ fn oversubscribed_decoders_incur_excluded_wait_and_protect_skipped_lanes() {
             "skipped decoder must be prioritized ahead of just-served cohort"
         );
     }
+}
+
+#[test]
+fn simultaneous_burst_coalesces_prefills_into_full_decode_batches() {
+    assert!(engine(2, false)
+        .configure_policy(PolicyConfig {
+            coalescing_horizon_tokens: -1.0,
+            ..Default::default()
+        })
+        .is_err());
+
+    let run_burst = |coalescing_horizon_tokens: f64| {
+        let mut s = interactive_engine(8, false);
+        s.prefill_graphs(&[512, 1024, 2048, 4096]).unwrap();
+        s.configure_policy(PolicyConfig {
+            coalescing_horizon_tokens,
+            ..Default::default()
+        })
+        .unwrap();
+        set_cost(&mut s, GraphKind::Prefill, 1, 512, 144 * MS);
+        set_cost(&mut s, GraphKind::Prefill, 1, 1024, 280 * MS);
+        set_cost(&mut s, GraphKind::Prefill, 1, 2048, 550 * MS);
+        set_cost(&mut s, GraphKind::Prefill, 1, 4096, 1080 * MS);
+        set_cost(&mut s, GraphKind::Decode, 1, 1, 27 * MS);
+        set_cost(&mut s, GraphKind::Decode, 2, 1, 30 * MS);
+        set_cost(&mut s, GraphKind::Decode, 4, 1, 37 * MS);
+        set_cost(&mut s, GraphKind::Decode, 8, 1, 48_500_000);
+        let handles: Vec<_> = (1..=4).map(|id| add(&mut s, id, 512, 128)).collect();
+        let mut sub_batch_decodes = 0usize;
+        let mut full_batch_decodes = 0usize;
+        for _ in 0..400 {
+            if handles.iter().all(|h| s.request(*h).is_err()) {
+                break;
+            }
+            let plan = step(&mut s, 0);
+            if plan.kind == GraphKind::Decode {
+                if plan.lanes.len() == 4 {
+                    full_batch_decodes += 1;
+                } else {
+                    sub_batch_decodes += 1;
+                }
+            }
+        }
+        (sub_batch_decodes, full_batch_decodes, s.now_ns)
+    };
+
+    let (base_sub, _, base_ns) = run_burst(0.0);
+    let (coal_sub, coal_full, coal_ns) = run_burst(PolicyConfig::default().coalescing_horizon_tokens);
+    assert!(
+        base_sub > coal_sub && coal_sub == 0,
+        "expected coalescing to eliminate sub-batch decode fragmentation: base_sub={base_sub}, coal_sub={coal_sub}"
+    );
+    assert!(coal_full >= 120, "expected full B=4 decode rounds, got {coal_full}");
+    assert!(coal_ns < base_ns, "coalesced burst makespan {coal_ns} should beat baseline {base_ns}");
+}
+
+#[test]
+fn short_prefill_tails_do_not_poison_full_chunk_graph_selection() {
+    let mut s = interactive_engine(2, false);
+    s.prefill_graphs(&[128, 3584, 4096]).unwrap();
+    let observe_prefill = |s: &mut RequestScheduler, cap: usize, work: usize, ns: u64| {
+        let step = ScheduledStep {
+            draft_tokens: 0,
+            kind: GraphKind::Prefill,
+            batch_capacity: 1,
+            token_capacity: cap,
+            packed_token_capacity: 0,
+            mixed: None,
+            lanes: vec![ScheduledLane {
+                request: RequestHandle { slot: 0, generation: 1 },
+                start_position: 0,
+                tokens: work,
+            }],
+            requires_feedback: true,
+        };
+        s.observe_execution(&step, gpu_time(ns));
+    };
+    observe_prefill(&mut s, 128, 128, 900 * MS);
+    observe_prefill(&mut s, 3584, 3584, 7_810 * MS);
+    observe_prefill(&mut s, 4096, 4096, 1_760 * MS);
+    // Repeated 128-token tails running in the 3584 graph at 1.51 s must not trick the
+    // scheduler into choosing 3584 over 4096 for a full 16K prefill.
+    for _ in 0..20 {
+        observe_prefill(&mut s, 3584, 128, 1_510 * MS);
+    }
+    let handle = add(&mut s, 1, 16_384, 32);
+    initialize(&mut s, handle);
+    let plan = s.plan().unwrap();
+    assert_eq!(plan.kind, GraphKind::Prefill);
+    assert_eq!(plan.token_capacity, 4096);
+    assert_eq!(plan.lanes[0].tokens, 4096);
+}
+
+#[test]
+fn unmeasured_terminal_prefill_discovery_uses_terminal_catalog_and_mixed_respects_alpha() {
+    // Unmeasured TerminalPrefill(4096) with prefill catalog [64, 512, 4096] must still
+    // be discovered when a 512-token prompt requires terminal completion.
+    let mut s = interactive_engine(2, false);
+    s.prefill_graphs(&[64, 512, 4096]).unwrap();
+    s.terminal_prefill_graphs(&[4096]).unwrap();
+    let mut graphs = super::tests::duration_graphs(2);
+    graphs.retain(|g| !g.kind.is_prefill() || matches!(g.token_capacity, 64 | 512 | 4096));
+    graphs.push(crate::execution::GraphDescriptor {
+        name: "terminal-4096".into(),
+        kind: GraphKind::TerminalPrefill,
+        sampling_mode: SamplingMode::General,
+        confidence_width: 0,
+        draft_tokens: 0,
+        handle: 99,
+        batch_capacity: 1,
+        token_capacity: 4096,
+        packed_token_capacity: 0,
+        prefill_capacity: 0,
+        estimated_duration_ns: 0,
+        input_bindings: vec![],
+        tuned_bindings: vec![],
+    });
+    for g in &mut graphs {
+        if g.kind == GraphKind::TerminalPrefill {
+            g.estimated_duration_ns = 0;
+        }
+    }
+    s.measured_graph_durations(&graphs).unwrap();
+    // 1024 > 512 (the largest non-terminal capacity), so completion requires TerminalPrefill(4096);
+    // even when deferred_prefill forces a 512-token tail onto TerminalPrefill(4096), discovery must
+    // use terminal_prefill_catalog rather than prefill_catalog.
+    let handle = add(&mut s, 1, 512, 32);
+    s.request_mut(handle).unwrap().deferred_prefill = true;
+    initialize(&mut s, handle);
+    let plan = s.plan().unwrap();
+    assert_eq!(plan.kind, GraphKind::TerminalPrefill);
+    assert_eq!(plan.token_capacity, 4096);
+
+    // Mixed service_rates and optimistic_tokens must apply adaptive_verification_alpha.
+    let mut m = mixed_engine(2, true, &[(2, 8, 512, 10 * MS)]);
+    m.configure_policy(PolicyConfig {
+        adaptive_verification_alpha: 2.0,
+        ..Default::default()
+    })
+    .unwrap();
+    let d = add(&mut m, 1, 64, 1024);
+    ready(&mut m, &[d]);
+    for _ in 0..32 {
+        m.request_mut(d).unwrap().acceptance.observe(0, 7, 3, true, None);
+    }
+    let req = m.request(d).unwrap();
+    let opt = m.optimistic_tokens(req, 8);
+    let expected_opt = super::rounds::forecast_tokens(&m.powered_curve(req, true), 8);
+    assert!((opt - expected_opt).abs() < 1e-12, "opt={opt} != expected={expected_opt}");
 }

@@ -358,3 +358,62 @@ def test_age_continuation_satisfies_the_reference_poisson_equation():
 def test_invalid_preferences_are_rejected(config):
     with pytest.raises(ValueError):
         UtilityConfig(*config)
+
+
+def test_simultaneous_burst_coalesces_prefills_into_full_decode_batches():
+    # Simultaneous B=8 burst on the synthetic catalog must coalesce prefills into
+    # higher-utilization decode batches and reduce max TTFT and sub-batch rounds.
+    base_policy = UtilityScheduler(Value(64), UtilityConfig(16, 4, 100, 0.1, "service", 0.0))
+    coal_policy = UtilityScheduler(Value(64), UtilityConfig(16, 4, 100, 0.1, "service"))
+    base = run(workloads()["burst_eight"], catalog(), Value(64), scheduler=base_policy, horizon_ms=15000)
+    coal = run(workloads()["burst_eight"], catalog(), Value(64), scheduler=coal_policy, horizon_ms=15000)
+    assert coal.summary["unfinished"] == 0
+    base_ttft = max(row["ttft_ms"] for row in base.requests)
+    coal_ttft = max(row["ttft_ms"] for row in coal.requests)
+    assert coal_ttft < base_ttft * 0.85, f"expected >=15% max TTFT reduction: {coal_ttft} vs {base_ttft}"
+    assert coal.trace[-1]["end_ms"] < base.trace[-1]["end_ms"] * 0.95
+    base_sub = sum(len(event["lanes"]) < 8 for event in base.trace if event["decode_capacity"])
+    coal_sub = sum(len(event["lanes"]) < 8 for event in coal.trace if event["decode_capacity"])
+    assert coal_sub <= base_sub // 2, f"coal_sub={coal_sub}, base_sub={base_sub}"
+    # Under low speculative acceptance, coalescing also reduces max TTFT and sub-batch rounds.
+    low_base_policy = UtilityScheduler(Value(64), UtilityConfig(16, 4, 100, 0.1, "service", 0.0))
+    low_coal_policy = UtilityScheduler(Value(64), UtilityConfig(16, 4, 100, 0.1, "service"))
+    low_base = run(workloads()["burst_eight_low"], catalog(), Value(64), scheduler=low_base_policy, horizon_ms=15000)
+    low_coal = run(workloads()["burst_eight_low"], catalog(), Value(64), scheduler=low_coal_policy, horizon_ms=15000)
+    assert low_coal.summary["unfinished"] == 0
+    assert max(row["ttft_ms"] for row in low_coal.requests) < max(row["ttft_ms"] for row in low_base.requests)
+    low_base_sub = sum(len(event["lanes"]) < 8 for event in low_base.trace if event["decode_capacity"])
+    low_coal_sub = sum(len(event["lanes"]) < 8 for event in low_coal.trace if event["decode_capacity"])
+    assert low_coal_sub < low_base_sub, f"low_coal_sub={low_coal_sub}, low_base_sub={low_base_sub}"
+
+
+def test_coalescing_surplus_vanishes_at_saturated_batch_and_single_token_budget():
+    graphs = (
+        Graph("prefill-512", 10.0, prefill_capacity=512),
+        Graph("decode-b4", 20.0, decode_capacity=4),
+        Graph("decode-b8", 45.0, decode_capacity=8),
+    )
+    decoders = [View(f"d{i}", 0, 256, ()) for i in range(4)]
+    # Saturated batch (4/20 > 5/45) with a single queued prefill yields zero coalescing bonus.
+    policy = UtilityScheduler(Value(64), UtilityConfig(16, 4, 100, 0.1, "service"))
+    policy.prepare([*decoders, View("p0", 512, 256, ())], graphs)
+    assert not policy._coalesce_token
+
+    # Single-token output budget finishes on prefill and never enters decode, so bonus is zero.
+    graphs_growing = (
+        Graph("prefill-512", 10.0, prefill_capacity=512),
+        Graph("decode-b1", 20.0, decode_capacity=1),
+        Graph("decode-b2", 22.0, decode_capacity=2),
+    )
+    policy.prepare([View("d0", 0, 256, ()), View("p0", 512, 1, ())], graphs_growing)
+    assert not policy._coalesce_token
+
+    # With 4 queued prefills and a faster B=8 bucket (8/32 > 4/20), multi-step K->K+m activates.
+    graphs_jump = (
+        Graph("prefill-512", 10.0, prefill_capacity=512),
+        Graph("decode-b4", 20.0, decode_capacity=4),
+        Graph("decode-b8", 32.0, decode_capacity=8),
+    )
+    prefills = [View(f"p{i}", 512, 256, ()) for i in range(4)]
+    policy.prepare([*decoders, *prefills], graphs_jump)
+    assert all(policy._coalesce_token.get(p.name, 0.0) > 0.0 for p in prefills)

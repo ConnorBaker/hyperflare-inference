@@ -6,8 +6,10 @@
 from dataclasses import dataclass, replace
 from math import exp, expm1, isfinite, log, log1p
 
-from .model import Action, Graph, Lane, Value, View
+from .model import Action, Graph, Lane, Value, View, expected_output
 from .scheduler import candidates
+
+COALESCING_HORIZON_TOKENS = 64.0
 
 
 @dataclass(frozen=True)
@@ -17,9 +19,15 @@ class UtilityConfig:
     adaptation_ms: float
     age_price: float = 0.0
     rate_history: str = "exponential"
+    coalescing_horizon_tokens: float = COALESCING_HORIZON_TOKENS
 
     def __post_init__(self):
-        if any(not isfinite(v) or v < 0 for v in (self.token_fairness, self.delivery_fairness, self.age_price)):
+        if any(not isfinite(v) or v < 0 for v in (
+            self.token_fairness,
+            self.delivery_fairness,
+            self.age_price,
+            self.coalescing_horizon_tokens,
+        )):
             raise ValueError("fairness values must be finite and nonnegative")
         if not isfinite(self.adaptation_ms) or self.adaptation_ms <= 0:
             raise ValueError("price adaptation time must be positive and finite")
@@ -118,6 +126,8 @@ class UtilityScheduler:
         self._references: dict[str, float] = {}
         self._token_normalizers: set[str] = set()
         self._delivery_normalizers: set[str] = set()
+        self._coalesce_token: dict[str, float] = {}
+        self._initial_prefill: dict[str, int] = {}
         self._mask_unknown_prices = False
 
     def prepare(self, views: list[View], catalog: tuple[Graph, ...], now_ms: float = 0.0,
@@ -129,6 +139,11 @@ class UtilityScheduler:
         self._references = {name: ref for name, ref in self._references.items() if name in names}
         self._token_normalizers.clear()
         self._delivery_normalizers.clear()
+        self._coalesce_token.clear()
+        self._initial_prefill = {name: total for name, total in self._initial_prefill.items() if name in names}
+        for view in views:
+            if view.remaining_prefill > 0 and view.name not in self._initial_prefill:
+                self._initial_prefill[view.name] = view.remaining_prefill
         self._mask_unknown_prices = mask_unknown_prices
         self.ages.clear()
         measured = catalog if known_graphs is None else tuple(g for g in catalog if g.name in known_graphs)
@@ -171,15 +186,67 @@ class UtilityScheduler:
                     has_delivery or not mask_unknown_prices):
                 self.ages[view.name] = (now_ms - view.last_service_ms,
                                        reference_wait, view.weight)
+        raw_coalesce: dict[str, float] = {}
+        decoders = [v for v in views if not v.remaining_prefill]
+        prefillers = [v for v in views if v.remaining_prefill and v.output_budget > 1]
+        if decoders and prefillers and self.config.coalescing_horizon_tokens > 0:
+            decode_graphs = [g for g in measured if g.decode_capacity > 0 and not g.prefill_capacity]
+            k = len(decoders)
+            q = len(prefillers)
+            if decode_graphs:
+                def best_decode_rate(n_streams: int) -> float:
+                    best = 0.0
+                    for graph in decode_graphs:
+                        served = min(n_streams, graph.decode_capacity)
+                        mean_out = sum(
+                            min(v.output_budget, expected_output(v.acceptance, graph.width))
+                            for v in decoders
+                        ) / k
+                        best = max(best, served * mean_out / graph.duration_ms)
+                    return best
+
+                base_rate = best_decode_rate(k)
+                best_surplus_per_horizon = 0.0
+                if base_rate > 0:
+                    for added in range(1, q + 1):
+                        next_rate = best_decode_rate(k + added)
+                        if next_rate > base_rate:
+                            multiplier = ((k + added) / added) * (1.0 - base_rate / next_rate)
+                            best_surplus_per_horizon = max(
+                                best_surplus_per_horizon, self.value.decode_value * multiplier
+                            )
+                if best_surplus_per_horizon > 0:
+                    peer_budget = min(v.output_budget for v in decoders)
+                    for view in prefillers:
+                        horizon = min(
+                            self.config.coalescing_horizon_tokens,
+                            float(view.output_budget - 1),
+                            float(peer_budget),
+                        )
+                        if horizon > 0:
+                            initial_prefill = max(
+                                self._initial_prefill.get(view.name, view.remaining_prefill),
+                                view.remaining_prefill,
+                            )
+                            raw_coalesce[view.name] = (
+                                view.weight * best_surplus_per_horizon * horizon
+                                / initial_prefill
+                            )
         self.log_scale = max([0.0, log(self.value.decode_value),
                              log(self.config.age_price) if self.config.age_price else float("-inf"),
+                             *(log(value) for value in raw_coalesce.values() if value > 0),
                              *(price.log_price - log(price.maximum_rate)
                                     for row in self.prices.values()
                                     for price in (row.tokens, row.deliveries) if price is not None)])
+        if raw_coalesce:
+            unit = exp(-self.log_scale)
+            self._coalesce_token = {name: unit * value for name, value in raw_coalesce.items()}
 
     def lane_value(self, lane: Lane) -> float:
         prices = self.prices[lane.name]
         work = exp(-self.log_scale) * lane.useful_work(self.value)
+        if lane.prefill and lane.name in self._coalesce_token:
+            work += self._coalesce_token[lane.name] * lane.prefill
         if prices.tokens is not None and (not self._mask_unknown_prices or lane.name in self._token_normalizers):
             work += prices.tokens.value(lane.prefill + lane.expected_output, self.log_scale)
         return work

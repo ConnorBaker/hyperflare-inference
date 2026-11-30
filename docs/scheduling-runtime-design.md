@@ -209,6 +209,20 @@ output token: beta + f/x
 output delivery: g/z
 ```
 
+When active decoders are under-batched relative to the measured decode or
+speculative catalog and queued prefills can enter decode (`max_new_tokens > 1`,
+not `prompt_logprobs`), each queued prefiller's per-token prefill price receives
+an additional coalescing continuation term pricing the multi-step `K -> K + m`
+decode-batch throughput surplus over a bounded per-stream decode horizon
+(`coalescing_horizon_tokens`, default `64.0`, clamped to each prefiller's
+post-prefill output budget and the active decoders' minimum remaining budget),
+amortized uniformly across the prefiller's uncached prompt tokens so total
+credit sums to 1× regardless of chunking and chunk sizing stays smooth under
+active decoder waiting age. The surplus is valued at intrinsic
+`output_token_value`, avoiding amplification of low-rate fairness prices, and
+vanishes when active decode capacity is already saturated or when a queued
+prefiller cannot enter decode (`max_new_tokens == 1`).
+
 Only decoding requests have a delivery coordinate or output-age cost. Normalized
 service prices follow the entropy-dual update in `scheduling-utility.md`. When a
 prefilling request's maximum feasible token rate changes between chunks (for
@@ -403,16 +417,32 @@ Every selected complete speculative program enters the cost catalog with its
 actual B/D/W/P. A smaller captured producer is a distinct physical program;
 metadata must not relabel it as a deeper producer.
 
-The first positive device observation sets the estimate. Further valid samples
-while fresh use the median of the last nine replay observations, averaging the
-middle pair when fewer than nine samples give an even count. An entry becomes stale after 30 seconds
+The first positive device observation sets the estimate. For non-prefill
+graphs, further valid samples while fresh use the median of the last nine
+replay observations, averaging the middle pair when fewer than nine samples give
+an even count. For pure prefill graphs (`PREFILL`, `TERMINAL_PREFILL`, and
+`SCORED_PREFILL`), samples are stratified across six fill-ratio and KV-context
+depth buckets (`u <= 0.5` vs `u > 0.5` crossed with `< 4096`, `4096..32768`,
+and `>= 32768` starting tokens), each retaining a nine-sample rolling median.
+Predictions fit a three-parameter nonnegative linear model
+`theta_0 + theta_1 * u + theta_2 * u * (start_position / 4096)` by exact
+relative-error-weighted nonnegative least squares over populated stratum
+medians; when only a narrow fill regime (spread `< 0.15`) has been observed,
+queries above `u_max` apply a bounded constant-throughput upward floor
+`t_at_umax * min(u / u_max, 4)` to the base term (before adding `theta_2 * h`)
+so partial fills cannot discount full-chunk cost estimates or lock out a large
+capacity after TTL reset. When a smaller prefill capacity has no deep-context observations
+(`start_position >= 4096`), it borrows the per-token KV-context slope
+`theta_2 / peer_capacity` from the largest fresh strictly larger peer of the
+same graph kind so deep prompts do not drift down onto stale shallow smaller
+capacities. An entry becomes stale after 30 seconds
 without a valid observation. Its measured cost remains available for selection
 and service-rate normalization. The first valid observation of a stale entry
-replaces its estimate directly; elapsed time alone never makes a measured graph
-unknown. When multiple packed speculative shapes cover a `(batch, width)` lookup
-for service-rate normalization or continuation pricing, Helios takes the minimum
-positive measured duration across matching shapes and returns zero only when
-every matching shape is unmeasured.
+replaces its estimate directly (clearing all prefill strata); elapsed time alone
+never makes a measured graph unknown. When multiple packed speculative shapes
+cover a `(batch, width)` lookup for service-rate normalization or continuation
+pricing, Helios takes the minimum positive measured duration across matching
+shapes and returns zero only when every matching shape is unmeasured.
 
 The raw device observation is the maximum positive rank-local CUDA replay interval.
 When the prepared graphs expose frame-owned readiness timestamps, the cost sample
@@ -559,13 +589,15 @@ resource availability, and feedback dependencies without rerunning selection.
 Cancellation stops further selection immediately; pages and state slots remain
 owned through their last submitted fence.
 
-The transport has two frame slots. Only ordinary decode and complete speculative
-generation may occupy both. Prefill, scored prefill, mixed execution, resume,
-vision, and state operations drain the window. Unknown or stale costs, grammar,
-copy-only proposals, host-fed pending tokens or committed cursors, history
-inputs, and phase transitions also require completion feedback. Dependency
-checks apply to the actual selected program. A finishing prefill exposes its
-decoder and checkpoint operation only after completion.
+The transport has two frame slots. Ordinary decode, complete speculative
+generation, and consecutive nonterminal `PREFILL` chunks may occupy both when
+they neither reach prompt completion or a conditioned-window limit nor arm or
+land on a checkpoint cut. Terminal prefill (`TERMINAL_PREFILL`), scored prefill,
+mixed execution, resume, vision, and state operations drain the window. Unknown
+or stale costs, grammar, copy-only proposals, host-fed pending tokens or
+committed cursors, history inputs, and phase transitions also require completion
+feedback. Dependency checks apply to the actual selected program. A finishing
+prefill exposes its decoder and checkpoint operation only after completion.
 
 Checkpoint retention uses the exact token endpoints supplied by the native
 frontend. Zero snapshot capacity disables all checkpoint cuts. Otherwise, the last
@@ -649,6 +681,7 @@ Defaults specify these preferences:
 | `adaptation_ms` | 100 | Service-price adaptation time |
 | `estimate_ttl_ns` | 30,000,000,000 | Timing freshness interval |
 | `adaptive_verification_alpha` | 1 | Exponent on prefix-survival estimates in speculative selection scores |
+| `coalescing_horizon_tokens` | 64 | Output-token horizon for decode-batch coalescing bonus on queued prefills |
 
 These weights express a throughput/cadence tradeoff. They are not graph timing
 measurements or latency guarantees. Setting fairness or age coefficients to zero
