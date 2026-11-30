@@ -50,6 +50,8 @@ pub const RENDEZVOUS_PORT: u16 = 29800;
 pub const GRANT_SECONDS: u64 = 600;
 /// How long peers may keep running after rank zero exits before they receive STOP.
 const PEER_GRACE: Duration = Duration::from_secs(30);
+/// Maximum time `stop_group` waits for rank zero to drain before forcing peer shutdown.
+const RANK_ZERO_STOP_TIMEOUT: Duration = Duration::from_secs(120);
 /// An agent sends an empty LOG frame after 20 silent seconds, so an attachment silent for longer
 /// has lost its node.
 const ATTACH_TIMEOUT: Duration = Duration::from_secs(90);
@@ -682,6 +684,9 @@ impl Controller {
         });
         let mut serving = spec.as_ref().map_or_else(Vec::new, |s| s.serving.clone());
         serving.extend(options.serving.iter().cloned());
+        // RoCE shape lives in Grant's dedicated booleans; strip any legacy flags saved in
+        // `spec.serving` so overriding `--roce-ring` <-> `--roce-chain` never conflicts.
+        serving.retain(|arg| arg != "--roce-ring" && arg != "--roce-chain");
         let verify_weights = options.verify_weights
             || options.run_args.serving.verify_weights
             || serving.iter().any(|arg| arg == "--verify-weights");
@@ -1435,6 +1440,31 @@ impl Controller {
             .map_err(|e| at(&nodes[rank].name, e))
         }))?;
 
+        // Controller-uploaded files on rank zero still need agent-side verification and
+        // publication into the managed model cache before peers fetch or ranks launch.
+        if matches!(&core.holder, Holder::Controller { .. }) {
+            let files: Vec<RankFile> = core
+                .files
+                .iter()
+                .map(|f| RankFile {
+                    name: f.name.clone(),
+                    size: f.size,
+                    ranges: vec![(0, f.size)],
+                })
+                .collect();
+            transfer(
+                &mut sessions[0],
+                &nodes[0],
+                &statuses[0],
+                &transfer_grant,
+                &core.publisher,
+                &nodes[0],
+                &complete,
+                &files,
+                1,
+            )
+            .map_err(|e| at(&nodes[0].name, e))?;
+        }
         // Launch needs the complete source on rank zero. Prestaging also fetches peer ranges;
         // serving launches leave those ranges to the rank processes.
         let mut source = match &core.holder {
@@ -1779,10 +1809,12 @@ impl Controller {
             });
             if stopping {
                 eprintln!(
-                    "stopping rank 0 on {}; waiting for it to drain (Ctrl-C stops every rank now)",
-                    zero.name
+                    "stopping rank 0 on {}; waiting up to {}s for it to drain (Ctrl-C stops every rank now)",
+                    zero.name,
+                    RANK_ZERO_STOP_TIMEOUT.as_secs()
                 );
                 grace = PEER_GRACE;
+                let deadline = Instant::now() + RANK_ZERO_STOP_TIMEOUT;
                 loop {
                     match self.group_running(zero, group) {
                         Ok(true) => {}
@@ -1796,6 +1828,15 @@ impl Controller {
                         }
                     }
                     if interrupted() {
+                        grace = Duration::ZERO;
+                        break;
+                    }
+                    if Instant::now() >= deadline {
+                        eprintln!(
+                            "rank 0 on {} did not exit within {}s; stopping peers now",
+                            zero.name,
+                            RANK_ZERO_STOP_TIMEOUT.as_secs()
+                        );
                         grace = Duration::ZERO;
                         break;
                     }
@@ -2974,18 +3015,23 @@ mod tests {
         }
         assert_eq!(exits, BTreeMap::from([(0, 0), (1, 0)]));
 
-        // Rank zero holds the complete core. Peer processes fetch their own shards during
-        // serving bootstrap; the controller starts them without a local core.
-        let complete = zero.agent.cache.join(format!(
-            "cores/{}/model.safetensors",
-            launch.grant.complete_directory()
-        ));
+        // Rank zero holds the complete core in its unified `helios::core::cache::Root`. Peer
+        // processes fetch their own shards during serving bootstrap; the controller starts them
+        // without a local core.
+        let complete_entry = zero
+            .agent
+            .resolve_orbit_entry(&launch.grant.complete_directory())
+            .unwrap()
+            .expect("complete core published in rank zero Root");
+        let complete = complete_entry.directory().join("model.safetensors");
         assert_eq!(fs::read(&complete).unwrap(), bytes);
-        let partial = one.agent.cache.join(format!(
-            "cores/{}/model.safetensors",
-            launch.grant.cache_directory(1)
-        ));
-        assert!(!partial.exists());
+        assert!(complete.with_file_name(".verified").is_file());
+        assert!(
+            one.agent
+                .resolve_orbit_entry(&launch.grant.cache_directory(1))
+                .unwrap()
+                .is_none()
+        );
         for harness in [&zero, &one] {
             let selected = match executable {
                 Some(bytes) => {
@@ -3053,9 +3099,14 @@ mod tests {
                 .is_empty()
         );
         assert!(complete.is_file());
-        assert!(!partial.exists());
+        assert!(
+            one.agent
+                .resolve_orbit_entry(&launch.grant.cache_directory(1))
+                .unwrap()
+                .is_none()
+        );
 
-        // Staging places and verifies the core without executables or ranks.
+        // Staging places and verifies the core on BOTH rank zero and peers without executables or ranks.
         let staged = ResolvedCore {
             export: "export2".into(),
             ..core.clone()
@@ -3076,18 +3127,22 @@ mod tests {
             .unwrap();
         assert!(launch.ranks.is_empty());
         assert_eq!(launch.grant.name, "push-model");
+        let zero_staged = zero
+            .agent
+            .resolve_orbit_entry(&launch.grant.complete_directory())
+            .unwrap()
+            .expect("nodes[0] verified and published after orbit push");
         assert_eq!(
-            fs::read(zero.agent.cache.join(format!(
-                "cores/{}/model.safetensors",
-                launch.grant.complete_directory()
-            )))
-            .unwrap(),
+            fs::read(zero_staged.directory().join("model.safetensors")).unwrap(),
             bytes
         );
-        let staged_rank = one.agent.cache.join(format!(
-            "cores/{}/model.safetensors",
-            launch.grant.cache_directory(1)
-        ));
+        assert!(zero_staged.directory().join(".verified").is_file());
+        let staged_rank_entry = one
+            .agent
+            .resolve_orbit_entry(&launch.grant.cache_directory(1))
+            .unwrap()
+            .expect("peer rank published in helios::core::cache::Root");
+        let staged_rank = staged_rank_entry.directory().join("model.safetensors");
         assert_eq!(
             fs::read(&staged_rank).unwrap()[40_000..48_000],
             bytes[40_000..48_000]
@@ -3124,16 +3179,22 @@ mod tests {
                 },
             )
             .unwrap();
-        let complete = zero.agent.cache.join(format!(
-            "cores/{}/model.safetensors",
-            staged.grant.complete_directory()
-        ));
+        let complete = zero
+            .agent
+            .resolve_orbit_entry(&staged.grant.complete_directory())
+            .unwrap()
+            .expect("external complete core published on rank zero")
+            .directory()
+            .join("model.safetensors");
         assert_eq!(fs::read(&complete).unwrap(), bytes);
         assert!(complete.with_file_name(".verified").is_file());
-        let partial = one.agent.cache.join(format!(
-            "cores/{}/model.safetensors",
-            staged.grant.cache_directory(1)
-        ));
+        let partial = one
+            .agent
+            .resolve_orbit_entry(&staged.grant.cache_directory(1))
+            .unwrap()
+            .expect("external peer rank published on rank one")
+            .directory()
+            .join("model.safetensors");
         assert_eq!(
             fs::read(&partial).unwrap()[40_000..48_000],
             bytes[40_000..48_000]

@@ -373,6 +373,10 @@ pub struct AgentArgs {
     /// Address and port to listen on.
     #[arg(long, value_name = "IP:PORT", default_value = "0.0.0.0:29900")]
     pub listen: String,
+
+    /// Prepared-model cache root shared by staged and served cores.
+    #[arg(long, alias = "model-cache", alias = "package-cache", value_name = "PATH")]
+    pub core_cache: Option<PathBuf>,
 }
 
 #[derive(Debug, Subcommand)]
@@ -399,6 +403,9 @@ pub enum AgentCommand {
         /// Address and port the installed agent listens on.
         #[arg(long, value_name = "IP:PORT", default_value = "0.0.0.0:29900")]
         listen: String,
+        /// Prepared-model cache root passed to the installed agent service.
+        #[arg(long, alias = "model-cache", alias = "package-cache", value_name = "PATH")]
+        core_cache: Option<PathBuf>,
     },
     /// Remove this host's authorized controllers and pairing codes; keep its key and cache.
     Reset,
@@ -655,11 +662,9 @@ pub struct OrbitRun {
 }
 
 impl OrbitRun {
-    /// Serving options every rank loads with.
+    /// Serving options every rank loads with. RoCE shape travels in Grant's dedicated fields.
     pub fn rank_options(&self, matches: &clap::ArgMatches) -> Vec<String> {
-        let mut options = self
-            .serving
-            .rank_options(Shape::from_flags(self.roce_ring, self.roce_chain));
+        let mut options = self.serving.rank_options(Shape::Mesh);
         // Explicit defaults must override saved values, while omitted defaults must not.
         if self.serving.kv_cache_limit == KvCacheLimit::Memory
             && matches.value_source("kv_cache_limit")

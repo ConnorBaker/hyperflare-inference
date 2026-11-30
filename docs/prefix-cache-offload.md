@@ -164,14 +164,14 @@ holds every rank's bytes in one process. Each disk peer uses its host's intake.
 Automatic registered intake is additional to the warm budget whenever warm
 memory or local disk is enabled. It needs no setting: its slot count is
 `2 × max_active × row_slots + 2 × WINDOW_PAGES`, where `WINDOW_PAGES = 64`,
-except for disk-only offload (`memory = 0` with local disk enabled) on an
+except for local tiers (`memory > 0` or local disk enabled) on an
 integrated-memory device (`CU_DEVICE_ATTRIBUTE_INTEGRATED`), where intake
 targets two streaming windows and two continuation rows,
 `2 × (WINDOW_PAGES + row_slots)` (`intake_slots(layout, 1)`).
 The warm checkpoint budget rounds down to whole slots. If host headroom cannot
 hold the full intake, it shrinks toward two complete windows,
 `2 × (WINDOW_PAGES + row_slots)`, and one warning reports the memory needed for
-full intake; on an integrated-memory disk-only host, the target already equals
+full intake; on an integrated-memory host, the target already equals
 that two-window floor, so host headroom neither shrinks it nor emits a warning.
 Concurrent unique-prefix disk restores and concurrent outbound disk stores on an
 integrated-memory disk-only host share and serialize window allocations through
