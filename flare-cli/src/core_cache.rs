@@ -70,7 +70,6 @@ impl Drop for Lease {
 }
 
 impl Lease {
-    #[cfg(test)]
     pub fn shared(directory: &Path) -> Result<Self, Failure> {
         let file = Self::open(directory)?;
         let lease = Self(file);
@@ -84,6 +83,12 @@ impl Lease {
         let lease = Self(Self::open(directory)?);
         lease.lock(libc::LOCK_EX)?;
         Ok(lease)
+    }
+
+    /// Atomically convert an exclusive lease into a shared lease on the same open file description.
+    pub fn downgrade(self) -> Result<Self, Failure> {
+        self.lock(libc::LOCK_SH)?;
+        Ok(self)
     }
 
     fn open(directory: &Path) -> Result<File, Failure> {
@@ -231,12 +236,6 @@ impl Drop for Pinned {
     }
 }
 
-/// Managed `helios::core::cache::Root` top-level directories that flat cache eviction must never
-/// remove even if a caller points `evict` at a shared cache root.
-const HELIOS_CACHE_DIRS: &[&str] = &[
-    "blobs", "models", "refs", "sources", "origins", "staging", "locks",
-];
-
 /// Remove a kind directory's units that nothing pins, leaving transfers in progress.
 pub fn evict(directory: &Path, pins: &Pins) -> Result<Vec<PathBuf>, Failure> {
     let pins = pins.lock().unwrap();
@@ -245,7 +244,8 @@ pub fn evict(directory: &Path, pins: &Pins) -> Result<Vec<PathBuf>, Failure> {
         let path = entry?.path();
         let name = path.file_name().and_then(|name| name.to_str());
         let hidden = name.is_none_or(|name| name.starts_with('.'));
-        let managed = name.is_some_and(|name| HELIOS_CACHE_DIRS.contains(&name));
+        let managed = name
+            .is_some_and(|name| flare_helios::core::cache::ROOT_DIRECTORIES.contains(&name));
         if !hidden && !managed && !pins.contains_key(&path) {
             let Some(_lease) = Lease::evict(&path)? else {
                 continue;
@@ -1937,7 +1937,7 @@ mod entry_path_tests {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().join("cores");
         fs::create_dir_all(&root).unwrap();
-        for managed in HELIOS_CACHE_DIRS {
+        for managed in flare_helios::core::cache::ROOT_DIRECTORIES {
             let dir = root.join(managed);
             fs::create_dir_all(&dir).unwrap();
             fs::write(dir.join("sentinel"), b"keep").unwrap();
@@ -1949,7 +1949,7 @@ mod entry_path_tests {
         let removed = evict(&root, &Pins::default()).unwrap();
         assert_eq!(removed, vec![stale.clone()]);
         assert!(!stale.exists());
-        for managed in HELIOS_CACHE_DIRS {
+        for managed in flare_helios::core::cache::ROOT_DIRECTORIES {
             assert!(
                 root.join(managed).join("sentinel").is_file(),
                 "managed directory {managed} must survive evict"

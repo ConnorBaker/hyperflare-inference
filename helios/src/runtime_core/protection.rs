@@ -229,10 +229,6 @@ impl AuthorizedCore {
     /// Whether this authorization verified supporting payloads and may enter a GPU loader.
     pub fn is_loadable(&self) -> bool {
         self.loadable
-            && match &self.kind {
-                AuthorizedKind::Legacy { .. } => true,
-                AuthorizedKind::Payload(core) => core.source.supporting_verified,
-            }
     }
 
     pub(super) fn require_loadable(&self) -> Result<()> {
@@ -2839,7 +2835,7 @@ impl PayloadAuthorizedCore {
     /// # Safety
     /// The core must be trusted and the selected device must match its architecture.
     pub unsafe fn load(mut self, rank: usize, ordinal: i32) -> Result<super::NativeResources> {
-        if !self.source.supporting_verified {
+        if !self.is_loadable() {
             return Err(invalid(
                 "metadata-only authorized core cannot be loaded; authorize with payload verification",
             ));

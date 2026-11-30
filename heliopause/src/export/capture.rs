@@ -2138,20 +2138,12 @@ fn current_platform(cuda: &Cuda) -> ExportResult<Option<String>> {
     let bus_id = std::ffi::CString::new(format!("{domain:04x}:{bus:02x}:{slot:02x}.0"))?;
     let nvml = helios_core::nvml::Nvml::load()
         .map_err(|error| invalid(format!("NVML is required to name an export: {error}")))?;
-    let handle = match nvml.device_by_pci_bus_id(&bus_id) {
-        Ok(handle) => handle,
-        Err(code) => {
-            cuda.check("nvmlDeviceGetHandleByPciBusId_v2", code)?;
-            unreachable!()
-        }
-    };
-    let pci = match nvml.device_pci_info(handle) {
-        Ok(pci) => pci,
-        Err(code) => {
-            cuda.check("nvmlDeviceGetPciInfo_v3", code)?;
-            unreachable!()
-        }
-    };
+    let handle = nvml
+        .device_by_pci_bus_id(&bus_id)
+        .map_err(|code| invalid(format!("nvmlDeviceGetHandleByPciBusId_v2: NVML error {code}")))?;
+    let pci = nvml
+        .device_pci_info(handle)
+        .map_err(|code| invalid(format!("nvmlDeviceGetPciInfo_v3: NVML error {code}")))?;
     match helios_core::core::naming::platform_from_pci(pci.device_id) {
         Some(platform) => Ok(Some(platform.to_string())),
         None => Err(invalid(format!(

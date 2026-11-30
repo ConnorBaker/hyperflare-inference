@@ -11,14 +11,10 @@ use super::{NativeResources, driver::Driver, format::invalid, memory::MemorySnap
 use crate::Result;
 use crate::nvml::Nvml;
 
-fn check(operation: &str, status: c_int) -> Result<()> {
-    if status == 0 {
-        Ok(())
-    } else {
-        Err(invalid(format!(
-            "occupied memory accounting: {operation} failed with NVML error {status}"
-        )))
-    }
+fn nvml_error(operation: &str, status: c_int) -> crate::Error {
+    invalid(format!(
+        "occupied memory accounting: {operation} failed with NVML error {status}"
+    ))
 }
 
 /// CUDA's cuMemGetInfo requires a context. NVML can observe discrete memory without one.
@@ -30,10 +26,10 @@ unsafe fn discrete_free(pci: &[c_char]) -> Result<u64> {
     let bus_id = unsafe { CStr::from_ptr(pci.as_ptr()) };
     let handle = nvml
         .device_by_pci_bus_id(bus_id)
-        .map_err(|code| check("nvmlDeviceGetHandleByPciBusId_v2", code).unwrap_err())?;
+        .map_err(|code| nvml_error("nvmlDeviceGetHandleByPciBusId_v2", code))?;
     let memory = nvml
         .device_memory_info(handle)
-        .map_err(|code| check("nvmlDeviceGetMemoryInfo", code).unwrap_err())?;
+        .map_err(|code| nvml_error("nvmlDeviceGetMemoryInfo", code))?;
     Ok(memory.free)
 }
 

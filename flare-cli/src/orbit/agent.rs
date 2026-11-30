@@ -290,15 +290,17 @@ struct Log {
     pins: Option<Pinned>,
     /// Managed `helios::core::cache::Root` lease held while the rank runs.
     core_lease: Option<CacheEntry>,
+    /// Shared staging-directory lock held when a rank runs directly from `staging/orbit`.
+    staging_lease: Option<cache::Lease>,
 }
 
 const RETAINED_BYTES: usize = 64 << 10;
 /// Maximum concurrent unauthenticated sessions awaiting handshake or authorization.
-/// Sized above a multi-host burst of parallel fabric transfers (e.g. 64 streams per peer) while
+/// Sized above a 16-rank burst of 64-stream fabric transfers (15 peers x 64 streams = 960) while
 /// still bounding pre-auth OS threads against connection floods.
-const MAX_PREAUTH_SESSIONS: usize = 256;
-/// Maximum total concurrent agent session threads (up to 16 ranks x 64 fabric streams plus control).
-const MAX_SESSIONS: usize = 1024;
+const MAX_PREAUTH_SESSIONS: usize = 1024;
+/// Maximum total concurrent agent session threads (fabric burst plus control/attach sessions).
+const MAX_SESSIONS: usize = 1152;
 /// Maximum time the rank reaper waits for stdout/stderr forwarders to reach EOF after the child
 /// exits before releasing GPUs, pins, leases, and notifying attached subscribers.
 const FORWARDER_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
@@ -341,7 +343,9 @@ pub struct Group {
     /// UUIDs of the GPUs the rank holds while it runs.
     pub gpus: Vec<String>,
     pub pid: i32,
-    /// Set immediately after `child.wait()` reaps the process so STOP cannot signal a reused PID.
+    /// Coordinates process reaping with STOP so `kill()` never targets a reused PID.
+    reap: Mutex<()>,
+    /// Set under `reap` before reaping the child so STOP cannot signal a reused PID.
     exited: AtomicBool,
     /// Rank zero's metrics URL, derived from its HTTP bind options; None for a peer rank.
     pub metrics_url: Option<String>,
@@ -372,6 +376,7 @@ impl Group {
         log.subscribers.clear();
         log.pins = None;
         log.core_lease = None;
+        log.staging_lease = None;
     }
 
     pub fn running(&self) -> bool {
@@ -497,8 +502,7 @@ const SAMPLE_PERIOD: Duration = Duration::from_secs(1);
 
 /// Parse `<export>-<len>-rank<R>` into `(<export>, R)` when a directory name follows that form.
 fn parse_rank_directory(directory: &str) -> Option<(&str, usize)> {
-    let (prefix, rank_str) = directory.rsplit_once("-rank")?;
-    let rank: usize = rank_str.parse().ok()?;
+    let (prefix, rank) = parse_rank_selector(directory)?;
     let (export, len_str) = prefix.rsplit_once('-')?;
     if export.is_empty() || len_str.parse::<u64>().is_err() {
         return None;
@@ -585,6 +589,9 @@ fn move_staged_tree(
             fs::rename(&src, &dst)?;
             files.push(dest_rel.to_string_lossy().into_owned());
         }
+    }
+    if relative.as_os_str().is_empty() {
+        files.sort();
     }
     Ok(())
 }
@@ -692,7 +699,11 @@ impl Agent {
 
     fn init_core_cache(&self) -> Result<(), Failure> {
         let _ = self.core_root()?;
-        fs::create_dir_all(cache::cores_directory(&self.staging_root()))?;
+        let staging_cores = cache::cores_directory(&self.staging_root());
+        fs::create_dir_all(&staging_cores)?;
+        for removed in cache::evict(&staging_cores, &self.pins)? {
+            eprintln!("removed abandoned staging {}", removed.display());
+        }
         Ok(())
     }
 
@@ -801,18 +812,28 @@ impl Agent {
         }
         let entry = staging.commit().map_err(|e| Failure::from(e.to_string()))?;
         let _ = fs::remove_dir_all(staged_dir);
-        let _ = fs::write(
-            entry.directory().join(VERIFIED),
-            format!("{} {}\n", grant.primary(), grant.core.length),
-        );
-        if real_core {
-            let _ = crate::distribution::write_verified_marker_for(
-                entry.directory(),
-                envelope,
-                &grant.core.export,
-                rank,
-                &entry_files,
-            );
+        let marker_result = (|| -> Result<(), Failure> {
+            fs::write(
+                entry.directory().join(VERIFIED),
+                format!("{} {}\n", grant.primary(), grant.core.length),
+            )?;
+            if real_core {
+                crate::distribution::write_verified_marker_for(
+                    entry.directory(),
+                    envelope,
+                    &grant.core.export,
+                    rank,
+                    &entry_files,
+                )?;
+            }
+            Ok(())
+        })();
+        if let Err(error) = marker_result {
+            let model = entry.model().to_owned();
+            let id = entry.id().to_owned();
+            drop(entry);
+            let _ = root.remove(&model, &id, false);
+            return Err(error);
         }
         root.publish_source_ref(
             &format!("orbit:{directory}"),
@@ -1014,9 +1035,7 @@ impl Agent {
             }
         }
         let mut cores = Vec::with_capacity(by_name.len());
-        let mut seen_names: std::collections::HashSet<String> = std::collections::HashSet::new();
-        for (name, entry) in by_name {
-            seen_names.insert(name.clone());
+        for (name, entry) in &by_name {
             let directory = entry.directory();
             let mut files = Vec::new();
             let mut bytes = 0u64;
@@ -1048,7 +1067,7 @@ impl Agent {
                     .unwrap()
                     .to_string_lossy()
                     .into_owned();
-                if seen_names.contains(&name) {
+                if by_name.contains_key(&name) {
                     continue;
                 }
                 let mut files = Vec::new();
@@ -1110,11 +1129,23 @@ pub fn serve_on(listener: TcpListener, agent: Arc<Agent>) -> Result<(), Failure>
     for connection in listener.incoming() {
         let Ok(stream) = connection else { continue };
         let Some(session_guard) = SlotGuard::try_acquire(&active_sessions, MAX_SESSIONS) else {
+            let peer = stream
+                .peer_addr()
+                .map(|a| a.to_string())
+                .unwrap_or_default();
+            eprintln!("shedding connection from {peer}: active session limit ({MAX_SESSIONS}) reached");
             drop(stream);
             continue;
         };
         let Some(preauth_guard) = SlotGuard::try_acquire(&preauth_sessions, MAX_PREAUTH_SESSIONS)
         else {
+            let peer = stream
+                .peer_addr()
+                .map(|a| a.to_string())
+                .unwrap_or_default();
+            eprintln!(
+                "shedding connection from {peer}: pre-auth session limit ({MAX_PREAUTH_SESSIONS}) reached"
+            );
             drop(stream);
             continue;
         };
@@ -1144,10 +1175,10 @@ fn session(
     // Downloads and staged entries stay leased for this controller session, which is the window in
     // which its transfers read those entries, and drop when the session ends.
     let mut downloads: Vec<CacheEntry> = Vec::new();
+    let mut staged_leases: BTreeMap<PathBuf, cache::Lease> = BTreeMap::new();
     let mut timeouts_cleared = false;
     loop {
-        let authorized = agent.is_controller(&session.remote())?;
-        if authorized && !timeouts_cleared {
+        if !timeouts_cleared && agent.is_controller(&session.remote())? {
             preauth_guard = None;
             session.clear_timeouts()?;
             timeouts_cleared = true;
@@ -1197,10 +1228,16 @@ fn session(
                 let request = json_body(&mut session, length)?;
                 have(agent, &mut pinned, &mut downloads, &request)
             }
-            frame::PUT => put(agent, &mut session, &mut pinned, length),
+            frame::PUT => put(agent, &mut session, &mut pinned, &mut staged_leases, length),
             frame::TRANSFER => {
                 let request = json_body(&mut session, length)?;
-                transfer(agent, &mut pinned, &mut downloads, &request)
+                transfer(
+                    agent,
+                    &mut pinned,
+                    &mut downloads,
+                    &mut staged_leases,
+                    &request,
+                )
             }
             frame::RUN | frame::ATTACH => {
                 let request = json_body(&mut session, length)?;
@@ -1421,6 +1458,7 @@ fn put(
     agent: &Agent,
     session: &mut Session,
     pinned: &mut Pinned,
+    staged_leases: &mut BTreeMap<PathBuf, cache::Lease>,
     length: u64,
 ) -> Result<Vec<u8>, Failure> {
     let mut body = session.body();
@@ -1446,11 +1484,17 @@ fn put(
         // `core_cache::evict` on `core_cache` or managed Helios directories.
         let staging = agent.staging_root();
         let entry = cache::entry(&staging, cache::kind_directory(kind)?, name)?;
-        let _lease = cache::Lease::write(&cache::unit(&staging, &entry))?;
+        let unit = cache::unit(&staging, &entry);
+        staged_leases.remove(&unit);
+        let lease = cache::Lease::write(&unit)?;
         let path = cache::store(&staging, kind, name, size, &ranges, &mut body)?;
         let unit = cache::unit(&staging, &path);
         let _ = fs::remove_file(unit.join(VERIFIED));
-        pinned.pin(unit);
+        pinned.pin(unit.clone());
+        staged_leases.insert(unit, lease.downgrade()?);
+        for removed in cache::evict(&cache::cores_directory(&staging), &agent.pins)? {
+            eprintln!("removed abandoned staging {}", removed.display());
+        }
         return Ok(Vec::new());
     }
     let entry = cache::entry(&agent.cache, cache::kind_directory(kind)?, name)?;
@@ -1470,6 +1514,7 @@ fn transfer(
     agent: &Agent,
     pinned: &mut Pinned,
     downloads: &mut Vec<CacheEntry>,
+    staged_leases: &mut BTreeMap<PathBuf, cache::Lease>,
     request: &Value,
 ) -> Result<Vec<u8>, Failure> {
     let grant = agent.grant(&request["grant"])?;
@@ -1491,6 +1536,7 @@ fn transfer(
         &format!("{directory}/{}", grant.primary()),
     )?;
     let staged_dir = primary.parent().unwrap();
+    staged_leases.remove(staged_dir);
     let _lease = cache::Lease::write(staged_dir)?;
     // If a verified entry is already published in `helios::core::cache::Root` and holds every
     // requested file at the expected size (and no fresh unverified staging overwrote it),
@@ -1628,6 +1674,9 @@ fn transfer(
     }
     let published = agent.publish_orbit_entry(staged_dir, &grant, rank, directory, &publisher)?;
     downloads.push(published);
+    for removed in cache::evict(&cache::cores_directory(&staging), &agent.pins)? {
+        eprintln!("removed abandoned staging {}", removed.display());
+    }
     eprintln!("{directory}: stored data verified");
     Ok(json!({"received": received, "verified": true})
         .to_string()
@@ -1822,10 +1871,14 @@ fn fetch(
             }
         }
     };
+    let _staging_lease = if _lease.is_none() && path.starts_with(&staging) {
+        let unit = cache::unit(&staging, &path);
+        pinned.pin(unit.clone());
+        Some(cache::Lease::shared(&unit)?)
+    } else {
+        None
+    };
     let file = File::open(&path).map_err(|e| format!("cannot open {}: {e}", path.display()))?;
-    if _lease.is_none() {
-        pinned.pin(cache::unit(&staging, &path));
-    }
     let size = file.metadata()?.len();
     let ranges = cache::ranges_from_json(size, request.get("ranges"))?;
     let mut reader = cache::RangeReader::new(&file, &ranges);
@@ -1917,6 +1970,7 @@ fn run(agent: &Arc<Agent>, request: &Value) -> Result<Arc<Group>, Failure> {
             .as_ref()
             .is_some_and(|source| source.public_key == mine.to_hex());
     let mut core_lease: Option<CacheEntry> = None;
+    let mut staging_lease: Option<cache::Lease> = None;
     let core = if local_core {
         let path = match &grant.core.source {
             Some(source) if source.public_key == mine.to_hex() => {
@@ -1944,7 +1998,9 @@ fn run(agent: &Arc<Agent>, request: &Value) -> Result<Arc<Group>, Failure> {
                         "cores",
                         &format!("{directory}/{}", grant.primary()),
                     )?;
-                    pins.pin(cache::unit(&staging, &path));
+                    let unit = cache::unit(&staging, &path);
+                    pins.pin(unit.clone());
+                    staging_lease = Some(cache::Lease::shared(&unit)?);
                     path
                 }
             }
@@ -2084,6 +2140,7 @@ fn run(agent: &Arc<Agent>, request: &Value) -> Result<Arc<Group>, Failure> {
         core: core_display,
         gpus,
         pid: child.id() as i32,
+        reap: Mutex::new(()),
         exited: AtomicBool::new(false),
         metrics_url: (rank == 0).then(|| metrics_url(&grant.rank_zero)),
         started: Instant::now(),
@@ -2095,6 +2152,7 @@ fn run(agent: &Arc<Agent>, request: &Value) -> Result<Arc<Group>, Failure> {
             subscribers: Vec::new(),
             pins: Some(pins),
             core_lease,
+            staging_lease,
         }),
     });
     groups.push(group.clone());
@@ -2133,9 +2191,37 @@ fn run(agent: &Arc<Agent>, request: &Value) -> Result<Arc<Group>, Failure> {
     }
     let finished = group.clone();
     thread::spawn(move || {
-        let status = child.wait();
-        // Record process reaping before draining pipes so STOP can never signal a reused PID.
-        finished.exited.store(true, Ordering::Release);
+        #[cfg(target_os = "linux")]
+        let status = {
+            // Wait for the child to exit without reaping so its PID stays reserved until `reap`
+            // is locked and `exited` is published, preventing STOP from signaling a reused PID.
+            let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+            loop {
+                let rc = unsafe {
+                    libc::waitid(
+                        libc::P_PID,
+                        finished.pid as libc::id_t,
+                        &mut info,
+                        libc::WEXITED | libc::WNOWAIT,
+                    )
+                };
+                if rc == 0
+                    || std::io::Error::last_os_error().raw_os_error() != Some(libc::EINTR)
+                {
+                    break;
+                }
+            }
+            let _reap = finished.reap.lock().unwrap();
+            finished.exited.store(true, Ordering::Release);
+            child.wait()
+        };
+        #[cfg(not(target_os = "linux"))]
+        let status = {
+            let status = child.wait();
+            let _reap = finished.reap.lock().unwrap();
+            finished.exited.store(true, Ordering::Release);
+            status
+        };
         let code = status.ok().and_then(|s| s.code()).unwrap_or(-1);
         let (lock, cvar) = &*forwarder_state;
         let deadline = Instant::now() + FORWARDER_DRAIN_TIMEOUT;
@@ -2204,12 +2290,13 @@ fn stream_group(session: &mut Session, group: &Group) -> Result<(), Failure> {
 fn stop(agent: &Agent, request: &Value) -> Result<Vec<u8>, Failure> {
     let group = named_group(agent, request)?;
     let running = {
-        let log = group.log.lock().unwrap();
-        let active = log.exit.is_none() && !group.exited.load(Ordering::Acquire);
+        let _reap = group.reap.lock().unwrap();
+        let active = !group.exited.load(Ordering::Acquire) && group.running();
         if active {
             // Signal the child's process group (created via `setpgid(0, 0)`); fall back to the
             // child PID if the group leader already changed groups.
-            // SAFETY: `group.pid` is an un-reaped child process of this agent while `exited` is false.
+            // SAFETY: Holding `group.reap` prevents the reaper from reaping `group.pid` while
+            // `exited` is false, so `group.pid` cannot have been recycled by the kernel.
             let rc = unsafe { libc::kill(-group.pid, libc::SIGTERM) };
             if rc != 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH) {
                 unsafe { libc::kill(group.pid, libc::SIGTERM) };
@@ -2294,6 +2381,33 @@ fn status(agent: &Agent, request: &Value) -> Result<Vec<u8>, Failure> {
 
 // ---- install -----------------------------------------------------------------------------------
 
+/// Quote one argument for a systemd `ExecStart=` line, escaping `%` specifiers and quotes.
+fn systemd_quote(value: &str) -> String {
+    let mut quoted = String::with_capacity(value.len() + 2);
+    quoted.push('"');
+    for ch in value.chars() {
+        match ch {
+            '\\' => quoted.push_str("\\\\"),
+            '"' => quoted.push_str("\\\""),
+            '%' => quoted.push_str("%%"),
+            '\n' => quoted.push_str("\\n"),
+            '\r' => quoted.push_str("\\r"),
+            _ => quoted.push(ch),
+        }
+    }
+    quoted.push('"');
+    quoted
+}
+
+fn systemd_unit(listen: &str, core_cache: Option<&Path>) -> String {
+    let cache_flag = core_cache
+        .map(|path| format!(" --core-cache {}", systemd_quote(&path.to_string_lossy())))
+        .unwrap_or_default();
+    format!(
+        "[Unit]\nDescription=Flare agent: runs this host's rank of a orbit's serving group\nAfter=network-online.target\n\n[Service]\nExecStart=%h/.local/lib/flare-agent/flare agent --listen {listen}{cache_flag}\nRestart=on-failure\nRestartSec=5\n\n[Install]\nWantedBy=default.target\n"
+    )
+}
+
 /// Install this executable as the host's agent service and prepare pairing.
 pub fn install(
     listen: &str,
@@ -2313,14 +2427,9 @@ pub fn install(
     fs::rename(&temporary, &destination)?;
     let unit_dir = home.join(".config/systemd/user");
     fs::create_dir_all(&unit_dir)?;
-    let cache_flag = core_cache
-        .map(|path| format!(" --core-cache {}", path.display()))
-        .unwrap_or_default();
     fs::write(
         unit_dir.join("flare-agent.service"),
-        format!(
-            "[Unit]\nDescription=Flare agent: runs this host's rank of a orbit's serving group\nAfter=network-online.target\n\n[Service]\nExecStart=%h/.local/lib/flare-agent/flare agent --listen {listen}{cache_flag}\nRestart=on-failure\nRestartSec=5\n\n[Install]\nWantedBy=default.target\n"
-        ),
+        systemd_unit(listen, core_cache),
     )?;
     let code = if accept_first {
         dir.set_accept_first()?;
@@ -3473,6 +3582,7 @@ pub mod tests {
             core: "model.safetensors".into(),
             gpus: Vec::new(),
             pid: 0,
+            reap: Mutex::new(()),
             exited: AtomicBool::new(false),
             metrics_url: None,
             started,
@@ -3483,6 +3593,7 @@ pub mod tests {
                 subscribers: Vec::new(),
                 pins: None,
                 core_lease: None,
+                staging_lease: None,
             }),
             metrics: Mutex::new(None),
         })
@@ -4496,6 +4607,79 @@ pub mod tests {
         assert_eq!(
             fs::metadata(&orbit_path).unwrap().permissions().mode() & 0o777,
             0o600
+        );
+    }
+
+    #[test]
+    fn abandoned_orbit_staging_reclaimed_on_startup_and_put_while_live_session_preserved() {
+        let harness = harness(34);
+        let staging_cores = cache::cores_directory(&harness.agent.staging_root());
+
+        // Startup (`init_core_cache`) reclaims unleased abandoned staging directories.
+        let startup_abandoned = staging_cores.join("abandoned-startup");
+        fs::create_dir_all(&startup_abandoned).unwrap();
+        fs::write(startup_abandoned.join("model.safetensors"), b"stale").unwrap();
+        harness.agent.init_core_cache().unwrap();
+        assert!(!startup_abandoned.exists());
+
+        // Live controller session A stages a core and stays connected; unleased `abandoned-put`
+        // is reclaimed when session B uploads another core, while session A's staged dir stays.
+        let mut session_a = pair_accept_first(&harness);
+        put(
+            &mut session_a,
+            "core",
+            "live-a/model.safetensors",
+            b"live-a-bytes",
+            None,
+        );
+        let abandoned_put = staging_cores.join("abandoned-put");
+        fs::create_dir_all(&abandoned_put).unwrap();
+        fs::write(abandoned_put.join("model.safetensors"), b"stale").unwrap();
+
+        let mut session_b = connect(&harness, &harness.controller);
+        put(
+            &mut session_b,
+            "core",
+            "live-b/model.safetensors",
+            b"live-b-bytes",
+            None,
+        );
+        assert!(!abandoned_put.exists());
+        assert!(staging_cores.join("live-a/model.safetensors").is_file());
+        assert!(staging_cores.join("live-b/model.safetensors").is_file());
+
+        // `Root::collect()` preserves both live-session staged directories, then reclaims `live-a`
+        // once session A disconnects and drops its shared staging lease.
+        let root = harness.agent.core_root().unwrap();
+        assert_eq!(root.collect().unwrap().staging, 0);
+        drop(session_a);
+        // Wait briefly for the agent thread to observe EOF and drop `staged_leases`.
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline {
+            if root.collect().unwrap().staging > 0 {
+                break;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert!(!staging_cores.join("live-a").exists());
+        assert!(staging_cores.join("live-b/model.safetensors").is_file());
+    }
+
+    #[test]
+    fn systemd_unit_quotes_core_cache_with_spaces_and_percent() {
+        let plain = systemd_unit("0.0.0.0:29900", None);
+        assert!(plain.contains("ExecStart=%h/.local/lib/flare-agent/flare agent --listen 0.0.0.0:29900\n"));
+        assert!(!plain.contains("--core-cache"));
+
+        let quoted = systemd_unit(
+            "0.0.0.0:29900",
+            Some(Path::new(r#"/data/my cores/%h/"quoted"\dir"#)),
+        );
+        assert!(
+            quoted.contains(
+                r#"ExecStart=%h/.local/lib/flare-agent/flare agent --listen 0.0.0.0:29900 --core-cache "/data/my cores/%%h/\"quoted\"\\dir""#
+            ),
+            "{quoted}"
         );
     }
 }

@@ -213,11 +213,10 @@ pub fn root(
                     || join.rank >= world
                     || peers[join.rank].is_some()
                 {
-                    eprintln!(
-                        "ignoring unexpected rendezvous join from {peer_addr} (version {}, rank {})",
-                        join.version, join.rank
+                    return Err(
+                        "serving rank has an incompatible protocol, duplicate rank, or invalid rank"
+                            .into(),
                     );
-                    continue;
                 }
                 endpoints[join.rank] = join.endpoint;
                 configure(&socket, TIMEOUT)?;
@@ -661,6 +660,7 @@ pub(crate) fn write_verified_marker_for(
             device,
         });
     }
+    files.sort_by(|a, b| a.name.cmp(&b.name));
     let marker = VerifiedMarker {
         version: 2,
         envelope: hex_bytes(&envelope),
@@ -716,11 +716,21 @@ fn verified_marker_matches(root: &Path, plan: &Plan, rank: usize) -> bool {
         return false;
     }
     // Cheap identity checks first: a file that was replaced, truncated, or rewritten fails
-    // without reading its contents.
-    for (file, expected) in plan.files.iter().zip(&marker.files) {
-        if entry_file_name(plan, file) != expected.name {
+    // without reading its contents. Match by filename so marker generation order cannot cause
+    // false misses on multi-file cores.
+    let by_name: std::collections::BTreeMap<&str, &VerifiedFile> = marker
+        .files
+        .iter()
+        .map(|file| (file.name.as_str(), file))
+        .collect();
+    if by_name.len() != plan.files.len() {
+        return false;
+    }
+    for file in &plan.files {
+        let name = entry_file_name(plan, file);
+        let Some(expected) = by_name.get(name.as_str()) else {
             return false;
-        }
+        };
         let Ok(metadata) = fs::metadata(root.join(&expected.name)) else {
             return false;
         };
@@ -1608,6 +1618,75 @@ mod tests {
         .unwrap();
         assert!(socket.read_exact(&mut [0; 8]).is_err());
         assert!(source.finish().is_err());
+    }
+
+    #[test]
+    fn verified_marker_matches_independent_of_file_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        fs::create_dir_all(root.join("weights")).unwrap();
+        fs::write(root.join("model.safetensors"), b"primary-bytes").unwrap();
+        fs::write(root.join("weights/b.safetensors"), b"companion-b").unwrap();
+        fs::write(root.join("weights/a.safetensors"), b"companion-a").unwrap();
+
+        let envelope = [0x42u8; 32];
+        // Write marker with unsorted order (as raw read_dir could produce).
+        write_verified_marker_for(
+            root,
+            envelope,
+            "exp-order",
+            1,
+            &[
+                "weights/b.safetensors".into(),
+                "model.safetensors".into(),
+                "weights/a.safetensors".into(),
+            ],
+        )
+        .unwrap();
+
+        let plan = Plan {
+            version: VERSION,
+            rank: 1,
+            export: "exp-order".into(),
+            primary: "orig-primary.safetensors".into(),
+            directory: "exp-order-rank1".into(),
+            files: vec![
+                FileSpec {
+                    name: "orig-primary.safetensors".into(),
+                    size: 13,
+                    ranges: vec![(0, 13)],
+                },
+                FileSpec {
+                    name: "weights/b.safetensors".into(),
+                    size: 11,
+                    ranges: vec![(0, 11)],
+                },
+                FileSpec {
+                    name: "weights/a.safetensors".into(),
+                    size: 11,
+                    ranges: vec![(0, 11)],
+                },
+            ],
+            model: "fixture".into(),
+            platform: "gb10".into(),
+            tensor_parallel: 2,
+            expected_envelope: envelope,
+            publisher: Publisher {
+                name: "Fixture".into(),
+                namespace: "local-development".into(),
+                development: true,
+                public_key: [0; 32],
+            },
+            topology: Topology::plan(&vec![b"a 127.0.0.1/8 -\n".to_vec(); 2], &[1, 2], false)
+                .unwrap(),
+            streams: 1,
+            stage_only: false,
+        };
+        assert!(verified_marker_matches(root, &plan, 1));
+
+        // Mutating one companion invalidates the marker.
+        fs::write(root.join("weights/a.safetensors"), b"companion-a-mutated").unwrap();
+        assert!(!verified_marker_matches(root, &plan, 1));
     }
 }
 

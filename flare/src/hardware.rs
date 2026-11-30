@@ -35,23 +35,23 @@ pub fn detect(count: usize) -> Result<&'static str> {
     for entry in visible.split(',') {
         let device = if let Ok(index) = entry.parse::<u32>() {
             nvml.device_by_index(index)
-                .map_err(|code| check("nvmlDeviceGetHandleByIndex_v2", code).unwrap_err())?
+                .map_err(|code| nvml_error("nvmlDeviceGetHandleByIndex_v2", code))?
         } else if entry.len() == 40 {
             let uuid = CString::new(entry)?;
             nvml.device_by_uuid(&uuid)
-                .map_err(|code| check("nvmlDeviceGetHandleByUUID", code).unwrap_err())?
+                .map_err(|code| nvml_error("nvmlDeviceGetHandleByUUID", code))?
         } else {
             let total = nvml
                 .device_count()
-                .map_err(|code| check("nvmlDeviceGetCount_v2", code).unwrap_err())?;
+                .map_err(|code| nvml_error("nvmlDeviceGetCount_v2", code))?;
             let mut candidates = Vec::new();
             for index in 0..total {
                 let candidate = nvml
                     .device_by_index(index)
-                    .map_err(|code| check("nvmlDeviceGetHandleByIndex_v2", code).unwrap_err())?;
+                    .map_err(|code| nvml_error("nvmlDeviceGetHandleByIndex_v2", code))?;
                 let uuid = nvml
                     .device_uuid(candidate)
-                    .map_err(|code| check("nvmlDeviceGetUUID", code).unwrap_err())?;
+                    .map_err(|code| nvml_error("nvmlDeviceGetUUID", code))?;
                 candidates.push((uuid, candidate));
             }
             candidates[unique_uuid(entry, &candidates)?].1
@@ -72,10 +72,7 @@ pub fn detect(count: usize) -> Result<&'static str> {
                         )
                     })?
             }
-            Err(code) => {
-                check("nvmlDeviceGetPciInfo_v3", code)?;
-                unreachable!()
-            }
+            Err(code) => return Err(nvml_error("nvmlDeviceGetPciInfo_v3", code)),
             Ok(pci) => platform(pci.device_id).ok_or_else(|| {
                 format!(
                     "GPU {entry} has unsupported PCI ID {:#010x}; specify --revision",
@@ -212,14 +209,9 @@ fn unique_uuid<T>(prefix: &str, candidates: &[(String, T)]) -> Result<usize> {
     }
 }
 
-fn check(operation: &str, code: c_int) -> Result<()> {
-    if code != 0 {
-        return Err(format!(
-            "hardware detection: {operation} failed with NVML error {code}; specify --revision"
-        )
-        .into());
-    }
-    Ok(())
+fn nvml_error(operation: &str, code: c_int) -> Box<dyn std::error::Error> {
+    format!("hardware detection: {operation} failed with NVML error {code}; specify --revision")
+        .into()
 }
 
 #[cfg(test)]

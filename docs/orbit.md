@@ -504,10 +504,15 @@ the staged directory without publishing an entry. `--verify-weights` asks each
 serving rank to digest its stored data during loading as well.
 
 Running groups and active controller sessions hold `flock` leases on published
-model-cache entries. Receiving a core never sweeps or evicts directories inside
-`<core-cache>`; use `flare models remove` and `flare models gc` to reclaim
-unleased entries and unreachable blobs. Receiving an executable override evicts
-only unpinned files in `~/.cache/flare/bin/`.
+model-cache entries. Receiving a core never sweeps or evicts published entries
+inside `<core-cache>/models/`; abandoned unleased directories under
+`<core-cache>/staging/orbit/` are reclaimed on agent startup, after subsequent
+core transfers, and by `flare models gc`. Use `flare models remove` and
+`flare models gc` to reclaim unleased published entries and unreachable blobs.
+Receiving an executable override evicts only unpinned files in
+`~/.cache/flare/bin/`. Flat rank directories left directly under
+`<core-cache>/` (or `~/.cache/flare/cores/`) by older agents are not migrated
+automatically and can be removed manually once unused.
 
 ## Prestaging
 
