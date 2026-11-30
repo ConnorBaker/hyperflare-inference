@@ -424,7 +424,7 @@ impl RequestScheduler {
                 .map(|r| self.service_rates(r))
                 .unwrap_or_default()
         });
-        let references = self.delivery_reference_intervals(&rates.map(|(_, d)| d));
+        let references = self.delivery_references(&rates.map(|(_, d)| d));
         let mut scale = 0.0f64
             .max(self.policy.output_token_value.ln())
             .max(self.policy.decode_age_price.ln())
@@ -445,7 +445,7 @@ impl RequestScheduler {
                     r.accounting.terminal_since_ns.expect("terminal retirement has a start time"),
                 ) as f64 / 1e6;
                 if let Some(reference) = references[slot] {
-                    values[slot].reference_delivery_ms = reference;
+                    values[slot].reference_delivery_ms = reference.excluded_wait_ms;
                     values[slot].age_price = self.policy.terminal_age_price;
                 }
                 continue;
@@ -467,9 +467,9 @@ impl RequestScheduler {
             if let Some(reference) = references[slot].filter(|_| deliveries.is_some()) {
                 delivery_log[slot] = service
                     .deliveries
-                    .unwrap_or_else(|| ServicePrice::initial(1.0 / reference))
+                    .unwrap_or_else(|| ServicePrice::initial(reference.served_share))
                     .log_price(self.policy.delivery_fairness);
-                values[slot].reference_delivery_ms = reference;
+                values[slot].reference_delivery_ms = reference.excluded_wait_ms;
                 values[slot].age_price = self.policy.decode_age_price;
                 let last_delivery = self.submissions.values().filter(|submission|
                     matches!(submission.kind, GraphKind::Decode | GraphKind::Speculative)
@@ -790,9 +790,10 @@ impl RequestScheduler {
                         continue;
                     }
                 }
+                let preceding = if horizon == 0 { 0 } else { duration_ns };
                 let offer = (
                     slot,
-                    self.lane_value(request, role, extent, horizon, values[slot]),
+                    self.lane_value_within(request, role, extent, preceding, horizon, values[slot]),
                 );
                 if mixed && role == GraphKind::Prefill {
                     let best = &mut prompts[usize::from(promoted)];
@@ -905,8 +906,25 @@ impl RequestScheduler {
         duration_ns: u64,
         value: LaneValue,
     ) -> f64 {
-        self.lane_value_for_tokens(
-            r, kind, self.lane_tokens(r, kind, capacity), duration_ns, value,
+        self.lane_value_within(r, kind, capacity, 0, duration_ns, value)
+    }
+
+    fn lane_value_within(
+        &self,
+        r: &LiveRequest,
+        kind: GraphKind,
+        capacity: usize,
+        preceding_ns: u64,
+        horizon_ns: u64,
+        value: LaneValue,
+    ) -> f64 {
+        self.lane_value_for_tokens_within(
+            r,
+            kind,
+            self.lane_tokens(r, kind, capacity),
+            preceding_ns,
+            horizon_ns,
+            value,
         )
     }
 
@@ -918,17 +936,32 @@ impl RequestScheduler {
         duration_ns: u64,
         value: LaneValue,
     ) -> f64 {
+        self.lane_value_for_tokens_within(r, kind, tokens, 0, duration_ns, value)
+    }
+
+    fn lane_value_for_tokens_within(
+        &self,
+        r: &LiveRequest,
+        kind: GraphKind,
+        tokens: usize,
+        preceding_ns: u64,
+        horizon_ns: u64,
+        value: LaneValue,
+    ) -> f64 {
         match kind {
             GraphKind::Prefill | GraphKind::TerminalPrefill | GraphKind::ScoredPrefill => value.prefill(
                 tokens,
                 r.consumed_tokens + tokens as u64 == r.prompt_tokens as u64,
             ),
-            GraphKind::Decode | GraphKind::Speculative => value.decode(
+            GraphKind::Decode | GraphKind::Speculative => value.decode_within(
                 self.expected_speculative_tokens(r, tokens),
-                duration_ns as f64 / 1e6,
+                preceding_ns as f64 / 1e6,
+                horizon_ns as f64 / 1e6,
             ),
-            GraphKind::Resume => value.decode(1.0, duration_ns as f64 / 1e6),
-            _ => self.prerequisite_value(r, kind, duration_ns, value),
+            GraphKind::Resume => {
+                value.decode_within(1.0, preceding_ns as f64 / 1e6, horizon_ns as f64 / 1e6)
+            }
+            _ => self.prerequisite_value(r, kind, horizon_ns, value),
         }
     }
 

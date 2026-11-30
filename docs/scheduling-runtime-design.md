@@ -110,29 +110,43 @@ When pricing candidate shapes on a GPU-confidence model, the stored per-request
 confidence forecast is adjusted by two online corrections derived solely from
 completed rounds:
 
-1. **Hierarchical per-request, per-depth drafter calibration (`RequestCalibration`
-   + `DepthCalibration`):** A slow round-level global prior `DepthCalibration`
-   (`clamp(realized / predicted, 0.0, 2.0)`, defaulting to `1.0` when
-   `predicted <= 1e-6`, initialized at `realized == predicted == 0.5^d` with
-   prior weight `4.0`, updated **once per completed round** from the mean
-   realized and predicted survival across contributing lanes with EWMA cap
-   `64.0`) provides instant model-wide protection for brand-new requests (e.g.,
-   if a drafter breaks globally) while preventing a single correlated
+1. **Hierarchical per-request, per-step drafter calibration (`RequestCalibration`
+   + `DepthCalibration`):** Calibration models the per-step conditional ratio
+   `clamp(realized / predicted, 0.0, 4.0)` (`CALIBRATION_FACTOR_MAX = 4.0`,
+   defaulting to `1.0` when `predicted <= 1e-6`) from offered, determined prefix
+   outcomes computed once in `complete_inner` (Rao-Blackwellized with
+   `completion_speculative_survival` when reported, else binary
+   acceptance/rejection). For each lane at depth `d`, let `w_d` be the preceding
+   depth's realized prefix survival clamped to `[0, 1]` (with `w_0 = 1.0`). When
+   `w_d > 1e-6`, the conditional realized step probability
+   `clamp(realized_d / w_d, 0.0, 1.0)` and raw per-step GPU confidence
+   `clamp(step_c_d, 0.0, 1.0)` supply an observation of weight `w_d`. A slow
+   round-level global prior `DepthCalibration` (initialized at
+   `realized == predicted == 0.5` with prior weight `4.0` and marked unobserved,
+   updated **once per completed round** from the contributing lanes'
+   survival-weighted conditional means with round weight
+   `clamp(sum(w_d) / count, 0.0, 1.0)` and EWMA cap `64.0`) provides immediate
+   model-wide protection for new requests while preventing a single correlated
    large-batch dip from overwriting the prior in one step. Each live request
-   maintains its own aged per-depth `RequestCalibration` (seeded
-   scale-invariantly at `anchor = max(predicted, 0.05)` with prior weight `2.0`
-   from the live global factor on its first observation at that depth, EWMA cap
-   `32.0`, 128-token half-life aging matching `PrefixEstimate`) so sequential
-   workloads, context lengths, and heterogeneous concurrent lanes do not bleed
-   calibration across requests, and censored unobserved depths decay their prior
-   weight so a single funded acceptance probe can escape stale priors. Updates
-   use the exact offered, determined prefix outcomes computed once in
-   `complete_inner` (Rao-Blackwellized with `completion_speculative_survival`
-   when reported, else binary acceptance/rejection). Pricing multiplies each
-   depth's stored mean by the request's calibration factor, adds the Hoeffding
-   optimistic margin using the minimum aged weight of the confidence forecast
-   and verification calibration during funded acceptance learning, clamps to
-   `[0, 1]`, and enforces nonincreasing prefix survival across depths.
+   maintains its own aged per-step `RequestCalibration` (seeded
+   scale-invariantly at `anchor = max(cond_pred, 0.05)` and
+   `realized = clamp(anchor * prior_factor, 0.0, 1.0)` with decayed prior weight
+   `2.0` on its first observation at that depth, updated with sample weight
+   `w_d`, EWMA cap `32.0`, and 128-token half-life aging matching
+   `PrefixEstimate`) so sequential workloads, context lengths, and heterogeneous
+   concurrent lanes do not bleed calibration across requests, and unobserved
+   depths decay their prior weight so a single funded acceptance probe can
+   escape stale priors. When a depth has no request-local observation, its
+   per-step factor (and first-observation seed `prior_factor`) uses the global
+   `DepthCalibration` at that depth if observed; otherwise it inherits the
+   deepest observed shallower depth (`prev` from `depth - 1` down to `0`,
+   preferring the request's local factor over the global factor at each depth),
+   defaulting to `1.0` when no shallower depth has been observed. Pricing
+   multiplies each depth's stored cumulative prefix mean by the cumulative
+   product of per-step calibration factors across `0..=depth`, adds the
+   Hoeffding optimistic margin using the minimum aged weight of the confidence
+   forecast and verification calibration during funded acceptance learning,
+   clamps to `[0, 1]`, and enforces nonincreasing prefix survival across depths.
 2. **Cross-lane order-statistic allocation surplus (`SurplusHistory`):** Inside
    a packed GPU-allocated round (`B >= 2`, `P < B * W`, `depth >= 1`), the
    device allocator observes fresh per-step confidences across all active lanes
