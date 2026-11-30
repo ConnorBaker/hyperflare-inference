@@ -22,7 +22,14 @@ struct DeliveryObservation {
     fence: Fence,
     before: ServicePrice,
     duration_ms: f64,
-    maximum_rate: f64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct DeliveryReference {
+    /// Expected excluded wait per served round under the batch-feasible reference: `(K - b) * T / b`.
+    pub excluded_wait_ms: f64,
+    /// Fraction of wall time served under the batch-feasible reference: `b / K`.
+    pub served_share: f64,
 }
 
 #[derive(Clone, Copy)]
@@ -39,8 +46,8 @@ impl ServiceAccounting {
             let mut price = observation.before;
             price.observe(
                 observation.duration_ms,
+                observation.duration_ms,
                 1.0,
-                observation.maximum_rate,
                 adaptation_ms,
             );
             self.deliveries = Some(price);
@@ -49,12 +56,17 @@ impl ServiceAccounting {
 }
 
 impl RequestScheduler {
-    pub(super) fn delivery_reference_intervals(
+    pub(super) fn delivery_references(
         &self,
         rates: &[Option<f64>; REQUEST_LANES],
-    ) -> [Option<f64>; REQUEST_LANES] {
+    ) -> [Option<DeliveryReference>; REQUEST_LANES] {
         let count = rates.iter().flatten().count() as f64;
-        let mut references = rates.map(|r| r.map(|r| count / r));
+        let mut references = rates.map(|r| {
+            r.map(|r| DeliveryReference {
+                excluded_wait_ms: (count - 1.0).max(0.0) / r,
+                served_share: (1.0 / count).min(1.0),
+            })
+        });
         let family = |r: &LiveRequest| match r.phase {
             RequestPhase::Decode if self.speculative_widths.is_empty() => Some(GraphKind::Decode),
             RequestPhase::Decode => Some(GraphKind::Speculative),
@@ -84,12 +96,17 @@ impl RequestScheduler {
             if streams == 0 {
                 continue;
             }
-            let mut per_delivery_ms = [f64::INFINITY; REQUEST_LANES];
+            let mut best = [(f64::INFINITY, 0.0f64); REQUEST_LANES];
             let mut consider = |nanos: u64, batch: usize, eligible: u64| {
-                if nanos == 0 || eligible == 0 { return; }
-                let cost = nanos as f64 / 1e6 / batch.min(eligible.count_ones() as usize) as f64;
+                if nanos == 0 || eligible == 0 {
+                    return;
+                }
+                let served = batch.min(eligible.count_ones() as usize) as f64;
+                let cost = nanos as f64 / 1e6 / served;
                 for slot in policy::bits(eligible) {
-                    per_delivery_ms[slot] = per_delivery_ms[slot].min(cost);
+                    if cost < best[slot].0 || (cost == best[slot].0 && served > best[slot].1) {
+                        best[slot] = (cost, served);
+                    }
                 }
             };
             if matches!(kind, GraphKind::Speculative) {
@@ -99,12 +116,17 @@ impl RequestScheduler {
                         let mut nanos = None;
                         for slot in policy::bits(mask) {
                             if let Some(ns) = self.speculative_duration(
-                                self.slots[slot].request.as_ref().unwrap(), batch, width) {
+                                self.slots[slot].request.as_ref().unwrap(),
+                                batch,
+                                width,
+                            ) {
                                 eligible |= 1 << slot;
                                 nanos = Some(ns);
                             }
                         }
-                        if let Some(ns) = nanos { consider(ns, batch, eligible); }
+                        if let Some(ns) = nanos {
+                            consider(ns, batch, eligible);
+                        }
                     }
                 }
             } else {
@@ -126,8 +148,12 @@ impl RequestScheduler {
                 }
             }
             for (slot, reference) in references.iter_mut().enumerate() {
-                if mask & (1 << slot) != 0 && per_delivery_ms[slot].is_finite() {
-                    *reference = Some(count * per_delivery_ms[slot]);
+                let (per_delivery_ms, served) = best[slot];
+                if mask & (1 << slot) != 0 && per_delivery_ms.is_finite() {
+                    *reference = Some(DeliveryReference {
+                        excluded_wait_ms: (count - served).max(0.0) * per_delivery_ms,
+                        served_share: (served / count).min(1.0),
+                    });
                 }
             }
         }
@@ -278,15 +304,15 @@ impl RequestScheduler {
             let (tokens, delivery) = match (submission.kind, lane) {
                 (GraphKind::Prefill | GraphKind::TerminalPrefill | GraphKind::ScoredPrefill, Some(l)) => (l.tokens as f64, 0.0),
                 (GraphKind::Decode | GraphKind::Speculative, Some(_)) =>
-                    (submission.expected_tokens[request.handle.slot as usize], 1.0),
+                    (submission.expected_tokens[request.handle.slot as usize], dt),
                 _ => (0.0, 0.0),
             };
             if let (Some(price), Some(rate)) = (&mut service.tokens, participant.token_rate) {
                 price.observe(dt, tokens, rate, self.policy.adaptation_ms);
             }
-            if let (Some(price), Some(rate)) = (&mut service.deliveries, participant.delivery_rate)
+            if let (Some(price), Some(_)) = (&mut service.deliveries, participant.delivery_rate)
             {
-                price.observe(dt, delivery, rate, self.policy.adaptation_ms);
+                price.observe(dt, delivery, 1.0, self.policy.adaptation_ms);
             }
         }
         service
@@ -312,7 +338,7 @@ impl RequestScheduler {
             });
         }
         let references = self
-            .delivery_reference_intervals(&participants.map(|p| p.and_then(|p| p.delivery_rate)));
+            .delivery_references(&participants.map(|p| p.and_then(|p| p.delivery_rate)));
         for (slot, participant) in participants
             .iter()
             .enumerate()
@@ -342,7 +368,7 @@ impl RequestScheduler {
             if let Some(reference) = references[slot] {
                 service
                     .deliveries
-                    .get_or_insert_with(|| ServicePrice::initial(1.0 / reference));
+                    .get_or_insert_with(|| ServicePrice::initial(reference.served_share));
             }
         }
         participants
@@ -382,24 +408,21 @@ impl RequestScheduler {
                     adaptation_ms,
                 );
             }
-            if let (Some(price), Some(rate)) = (&mut service.deliveries, participant.delivery_rate)
+            if let (Some(price), Some(_)) = (&mut service.deliveries, participant.delivery_rate)
             {
                 if output {
                     service.pending_delivery = Some(DeliveryObservation {
                         fence,
                         before: *price,
                         duration_ms,
-                        maximum_rate: rate,
                     });
                 }
-                price.observe(duration_ms, 0.0, rate, adaptation_ms);
+                price.observe(duration_ms, 0.0, 1.0, adaptation_ms);
             } else if output && service.deliveries.is_none() {
-                let rate = 1.0 / duration_ms;
                 service.pending_delivery = Some(DeliveryObservation {
                     fence,
-                    before: ServicePrice::initial(rate),
+                    before: ServicePrice::initial(1.0),
                     duration_ms,
-                    maximum_rate: rate,
                 });
             }
         }

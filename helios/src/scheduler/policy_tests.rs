@@ -839,7 +839,7 @@ fn pipelined_frames_use_ordered_completion_deltas_and_one_delivery_per_frame() {
     let mut s = engine(1, false);
     let h = add(&mut s, 1, 65, 32);
     ready(&mut s, &[h]);
-    let (token_rate, delivery_rate) = s.service_rates(s.request(h).unwrap());
+    let (token_rate, _) = s.service_rates(s.request(h).unwrap());
     let first = s.plan().unwrap();
     let a = Fence(s.submitted.0 + 1);
     s.commit(&first, a).unwrap();
@@ -851,12 +851,7 @@ fn pipelined_frames_use_ordered_completion_deltas_and_one_delivery_per_frame() {
     let mut deliveries = before.service.deliveries.unwrap();
     for (plan, fence, ms) in [(&first, a, 2), (&second, b, 3)] {
         tokens.observe(ms as f64, 1.0, token_rate.unwrap(), s.policy.adaptation_ms);
-        deliveries.observe(
-            ms as f64,
-            1.0,
-            delivery_rate.unwrap(),
-            s.policy.adaptation_ms,
-        );
+        deliveries.observe(ms as f64, ms as f64, 1.0, s.policy.adaptation_ms);
         complete_timed(&mut s, plan, fence, 0, true, gpu_time(ms * MS));
         let after = s.request(h).unwrap().accounting;
         price_close(after.service.tokens.unwrap(), tokens);
@@ -874,7 +869,7 @@ fn speculative_token_volume_and_visible_burst_service_have_separate_prices() {
     s.fixed_speculative_width(Some(8)).unwrap();
     let h = add(&mut s, 1, 65, 64);
     ready(&mut s, &[h]);
-    let (token_rate, delivery_rate) = s.service_rates(s.request(h).unwrap());
+    let (token_rate, _) = s.service_rates(s.request(h).unwrap());
     let plan = s.plan().unwrap();
     let fence = Fence(s.submitted.0 + 1);
     s.commit(&plan, fence).unwrap();
@@ -882,7 +877,7 @@ fn speculative_token_volume_and_visible_burst_service_have_separate_prices() {
     let mut token_price = before.tokens.unwrap();
     token_price.observe(30.0, 8.0, token_rate.unwrap(), s.policy.adaptation_ms);
     let mut hidden_price = before.deliveries.unwrap();
-    hidden_price.observe(30.0, 0.0, delivery_rate.unwrap(), s.policy.adaptation_ms);
+    hidden_price.observe(30.0, 0.0, 1.0, s.policy.adaptation_ms);
     complete_timed(&mut s, &plan, fence, 7, false, gpu_time(30 * MS));
     price_close(
         s.request(h).unwrap().accounting.service.tokens.unwrap(),
@@ -893,7 +888,7 @@ fn speculative_token_volume_and_visible_burst_service_have_separate_prices() {
         hidden_price,
     );
     let mut published_price = before.deliveries.unwrap();
-    published_price.observe(30.0, 1.0, delivery_rate.unwrap(), s.policy.adaptation_ms);
+    published_price.observe(30.0, 30.0, 1.0, s.policy.adaptation_ms);
     for _ in 0..8 {
         s.published_output(h, fence).unwrap();
         price_close(
@@ -1117,7 +1112,7 @@ fn first_published_output_initializes_delivery_history_and_preserves_token_price
     complete_timed(&mut s, &prefill, a, 0, true, gpu_time(3 * MS));
     let service = s.request(h).unwrap().accounting.service;
     price_close(service.tokens.unwrap(), tokens);
-    let deliveries = utility::ServicePrice::initial(1.0 / 3.0);
+    let deliveries = utility::ServicePrice::initial(1.0);
     price_close(service.deliveries.unwrap(), deliveries);
     let snapshot = s.plan().unwrap();
     assert_eq!(snapshot.kind, GraphKind::Snapshot);
@@ -1581,15 +1576,44 @@ fn delivery_reference_uses_batch_throughput_and_excludes_prefill_only_requests()
                 .and_then(|s| s.request.as_ref())
                 .and_then(|r| s.service_rates(r).1)
         });
-        s.delivery_reference_intervals(&rates)
+        s.delivery_references(&rates)
     };
-    assert_eq!(references(&s)[handles[0].slot as usize], Some(17.0));
+    // Both decoders fit in a single batch (b = 2, K = 2): zero excluded wait and full served share.
+    assert_eq!(
+        references(&s)[handles[0].slot as usize],
+        Some(service::DeliveryReference {
+            excluded_wait_ms: 0.0,
+            served_share: 1.0,
+        })
+    );
     for id in 3..=16 {
         add(&mut s, id, 32768, 128);
     }
-    assert_eq!(references(&s)[handles[0].slot as usize], Some(17.0));
+    // Prefill-only requests do not enter the delivery-bearing set K.
+    assert_eq!(
+        references(&s)[handles[0].slot as usize],
+        Some(service::DeliveryReference {
+            excluded_wait_ms: 0.0,
+            served_share: 1.0,
+        })
+    );
+    // When batch-1 has lower per-delivery cost than batch-2, b = 1 < K = 2 gives positive excluded wait.
+    set_cost(&mut s, GraphKind::Speculative, 1, 1, 4 * MS);
+    assert_eq!(
+        references(&s)[handles[0].slot as usize],
+        Some(service::DeliveryReference {
+            excluded_wait_ms: 4.0,
+            served_share: 0.5,
+        })
+    );
     set_cost(&mut s, GraphKind::Speculative, 16, 1, MS);
-    assert_eq!(references(&s)[handles[0].slot as usize], Some(1.0));
+    assert_eq!(
+        references(&s)[handles[0].slot as usize],
+        Some(service::DeliveryReference {
+            excluded_wait_ms: 0.0,
+            served_share: 1.0,
+        })
+    );
     let retained = references(&s);
     s.advance_to(s.now_ns + s.policy.estimate_ttl_ns).unwrap();
     assert_eq!(references(&s), retained);
@@ -5234,6 +5258,65 @@ fn gpu_confidence_calibration_isolates_two_lane_observations() {
 }
 
 #[test]
+fn gpu_confidence_per_step_calibration_recovers_underconfident_and_unobserved_depths() {
+    // Case 1: Underconfident per-step proxy (e.g. Simpson index 0.45 vs true conditional 0.80).
+    // Cumulative ratio at depth 4 is (0.80/0.45)^5 = 17.8, which a cumulative 2x clamp would crush.
+    let mut scheduler = joined_round_engine(crate::execution::PrefixAllocation::Gpu);
+    let handle = add(&mut scheduler, 1, 64, 1024);
+    ready(&mut scheduler, &[handle]);
+    let slots = scheduler.limits.request_capacity();
+    for _ in 0..32 {
+        let plan = scheduler.plan().unwrap();
+        let fence = Fence(scheduler.submitted.0 + 1);
+        scheduler.commit(&plan, fence).unwrap();
+        let mut records = completion_records(&scheduler, &plan, fence, 1);
+        let offered = plan.lanes[0].tokens.saturating_sub(1).min(plan.packed_token_capacity.saturating_sub(1));
+        records[handle.slot as usize].vector.as_mut().unwrap().offered_drafts = offered as i64;
+        let confidence = vec![vec![0.45f32; 15]; plan.batch_capacity];
+        let mut surv = vec![vec![-1.0f32; 15]; slots];
+        let mut prefix = 1.0f32;
+        for d in 0..offered {
+            prefix *= 0.80;
+            surv[handle.slot as usize][d] = prefix;
+        }
+        scheduler
+            .complete_packed_round_with_survival(fence, &records, gpu_time(MS), &confidence, Some(&surv))
+            .unwrap();
+    }
+    let curve = scheduler.speculative_curve(scheduler.request(handle).unwrap(), false);
+    assert!(curve[0] > 0.72, "depth 0 should calibrate up to ~0.80, got {:?}", &curve[..5]);
+    assert!(curve[3] > 0.32, "depth 3 should calibrate up to ~0.41 without cumulative clamp collapse, got {:?}", &curve[..5]);
+
+    // Case 2: Overconfident drafter verified only through depth 1 (offered=2). Unobserved deeper
+    // steps inherit the deepest verified per-step factor instead of defaulting to unity.
+    let mut shallow = joined_round_engine(crate::execution::PrefixAllocation::Gpu);
+    let req = add(&mut shallow, 1, 64, 1024);
+    ready(&mut shallow, &[req]);
+    for _ in 0..32 {
+        let plan = shallow.plan().unwrap();
+        let fence = Fence(shallow.submitted.0 + 1);
+        shallow.commit(&plan, fence).unwrap();
+        let mut records = completion_records(&shallow, &plan, fence, 1);
+        let offered = plan.lanes[0].tokens.saturating_sub(1).min(2);
+        records[req.slot as usize].vector.as_mut().unwrap().offered_drafts = offered as i64;
+        let confidence = vec![vec![0.85f32; 15]; plan.batch_capacity];
+        let mut surv = vec![vec![-1.0f32; 15]; slots];
+        let mut prefix = 1.0f32;
+        for d in 0..offered {
+            prefix *= 0.55;
+            surv[req.slot as usize][d] = prefix;
+        }
+        shallow
+            .complete_packed_round_with_survival(fence, &records, gpu_time(MS), &confidence, Some(&surv))
+            .unwrap();
+    }
+    let shallow_curve = shallow.speculative_curve(shallow.request(req).unwrap(), false);
+    assert!(shallow_curve[1] < 0.36, "verified depth 1 should be ~0.30, got {:?}", &shallow_curve[..5]);
+    assert!(shallow_curve[2] < 0.22, "unobserved depth 2 must inherit per-step calibration (~0.17), got {:?}", &shallow_curve[..5]);
+    assert!(shallow_curve[3] < 0.14, "unobserved depth 3 must inherit per-step calibration (~0.09), got {:?}", &shallow_curve[..5]);
+}
+
+#[test]
 fn gpu_allocation_surplus_invariants_and_within_request_variance() {
     // 1. Pure between-request heterogeneity (zero step-to-step variance): actual == forecast => factor == 1.0.
     let mut forecasts = rounds::Forecasts::new(8);
@@ -6428,4 +6511,103 @@ fn expensive_stale_shape_does_not_starve_smaller_stale_shapes_under_credit_refil
     assert!(saw_ordinary_2048, "smaller stale shape 2048 must recover and become Ordinary winner");
     // Bound P <= (0.002 / 0.998) * O + D uses the most recent refresh episode duration D.
     assert!(refresh_ns as f64 <= ordinary_ns as f64 * 0.002 / 0.998 + last_refresh_ns as f64);
+}
+
+#[test]
+fn balanced_unexcluded_decoders_maximize_throughput_without_delivery_or_age_penalty() {
+    // Without excluded decoders, served-time delivery fairness (+q_i) and excluded-only
+    // waiting age (sigma_i = 0, zero excluded wait) add no T-dependent penalty against
+    // deeper speculation that yields higher tok/s (P=6: 2.75/38ms = 72.4 tok/s vs P=3: 2.15/31ms = 69.4 tok/s).
+    let mut s = interactive_engine(4, true);
+    set_cost(&mut s, GraphKind::Decode, 1, 1, 22 * MS);
+    set_cost(&mut s, GraphKind::Speculative, 1, 3, 31 * MS);
+    set_cost(&mut s, GraphKind::Speculative, 1, 8, 38 * MS);
+    set_cost(&mut s, GraphKind::Speculative, 4, 3, 34 * MS);
+    set_cost(&mut s, GraphKind::Speculative, 4, 8, 41 * MS);
+
+    let add_decoder = |s: &mut RequestScheduler, id: u32| {
+        let h = add(s, id, 64, 512);
+        let now = s.now_ns;
+        let r = s.request_mut(h).unwrap();
+        r.phase = RequestPhase::Decode;
+        r.consumed_tokens = 64;
+        r.scheduled_consumed = 64;
+        r.generated_tokens = 1;
+        r.accounting.last_output_ns = Some(now);
+        // Survival ~ [0.70, 0.45, 0.25, 0.20, 0.15, 0.0, 0.0] -> E(3)=2.15, E(8)=2.75.
+        for _ in 0..64 {
+            r.acceptance
+                .observe(0, 7, 1, true, Some(&[0.70, 0.45, 0.25, 0.20, 0.15, 0.0, 0.0]));
+        }
+        h
+    };
+
+    // 1) Solo decoder: delivery fairness and age price remain active in lane_values,
+    //    sigma_i = 0, and balanced policy picks max-tok/s width 8.
+    let h1 = add_decoder(&mut s, 1);
+    let (values, age_price, _) = s.lane_values(0);
+    assert!(values[h1.slot as usize].delivery > 0.0);
+    assert!(age_price > 0.0);
+    assert_eq!(values[h1.slot as usize].reference_delivery_ms, 0.0);
+    let solo_plan = s.plan().unwrap();
+    assert_eq!(solo_plan.kind, GraphKind::Speculative);
+    assert_eq!(solo_plan.token_capacity, 8);
+
+    // 2) Full uncontended batch (B=4 decoders all served by batch=4 graph):
+    //    zero excluded decoders -> sigma_i = 0, and balanced policy STILL picks max-tok/s width 8.
+    let _h2 = add_decoder(&mut s, 2);
+    let _h3 = add_decoder(&mut s, 3);
+    let _h4 = add_decoder(&mut s, 4);
+    let batch_plan = s.plan().unwrap();
+    assert_eq!(batch_plan.kind, GraphKind::Speculative);
+    assert_eq!(batch_plan.batch_capacity, 4);
+    assert_eq!(batch_plan.token_capacity, 8);
+}
+
+#[test]
+fn oversubscribed_decoders_incur_excluded_wait_and_protect_skipped_lanes() {
+    // With 8 active decoders and max batch 4, 4 decoders are genuinely excluded each round.
+    // The reference excluded wait is sigma_i = (8 - 4) * (T_ref / 4) > 0, and skipped
+    // decoders accumulate higher delivery prices and waiting ages than served decoders.
+    let mut s = interactive_engine(8, true);
+    set_cost(&mut s, GraphKind::Speculative, 4, 1, 20 * MS);
+    set_cost(&mut s, GraphKind::Speculative, 4, 8, 40 * MS);
+    // Disable larger batch shapes so K = 8 genuinely exceeds max batch capacity 4.
+    s.speculative_catalog.retain(|&(batch, _)| batch <= 4);
+
+    let handles: Vec<_> = (1..=8)
+        .map(|id| {
+            let h = add(&mut s, id, 64, 512);
+            let now = s.now_ns;
+            let r = s.request_mut(h).unwrap();
+            r.phase = RequestPhase::Decode;
+            r.consumed_tokens = 64;
+            r.scheduled_consumed = 64;
+            r.generated_tokens = 1;
+            r.accounting.last_output_ns = Some(now);
+            h
+        })
+        .collect();
+
+    let (values, _, _) = s.lane_values(0);
+    // Best per-delivery graph is batch=4, T=20ms -> sigma_i = (8 - 4) * (20 / 4) = 20ms.
+    assert!((values[handles[0].slot as usize].reference_delivery_ms - 20.0).abs() < 1e-9);
+
+    // Execute one round serving 4 decoders; the 4 excluded decoders must be selected next.
+    let first = s.plan().unwrap();
+    assert_eq!(first.lanes.len(), 4);
+    let served_first: Vec<_> = first.lanes.iter().map(|l| l.request).collect();
+    let fence = Fence(s.submitted.0 + 1);
+    s.commit(&first, fence).unwrap();
+    s.advance_to(s.now_ns + 40 * MS).unwrap();
+    complete_timed(&mut s, &first, fence, 0, true, gpu_time(40 * MS));
+
+    let second = s.plan().unwrap();
+    assert_eq!(second.lanes.len(), 4);
+    for lane in &second.lanes {
+        assert!(
+            !served_first.contains(&lane.request),
+            "skipped decoder must be prioritized ahead of just-served cohort"
+        );
+    }
 }

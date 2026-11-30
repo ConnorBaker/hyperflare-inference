@@ -176,16 +176,37 @@ def test_normalizer_changes_preserve_the_marginal_service_price(history):
 def test_delivery_reference_and_initial_price_use_feasible_batch_service(count):
     graphs = catalog()
     streams = [View(f"d{i}", 0, 4096, (1.0,) * 7) for i in range(count)]
-    expected = min(count * g.duration_ms / min(count, g.decode_capacity)
-                   for g in graphs if g.decode_capacity)
+    per_delivery_ms, neg_served = min(
+        (g.duration_ms / min(count, g.decode_capacity), -min(count, g.decode_capacity))
+        for g in graphs if g.decode_capacity)
+    served = -neg_served
+    expected_wait = (count - served) * per_delivery_ms
+    expected_share = served / count
     for extra_prefills in (0, 7):
         policy = scheduler(age=0.1)
         policy.prepare(streams + [View(f"p{i}", 32768, 4096, ())
                                   for i in range(extra_prefills)], graphs)
         assert len(policy.ages) == count
         for stream in streams:
-            assert policy.ages[stream.name][1] == pytest.approx(expected)
-            assert policy.prices[stream.name].deliveries.value(1, 0) == pytest.approx(4 * expected)
+            assert policy.ages[stream.name][1] == pytest.approx(expected_wait)
+            assert policy.prices[stream.name].deliveries.value(1, 0) == pytest.approx(4 / expected_share)
+
+
+def test_unexcluded_decoders_pick_peak_throughput_speculation_depth():
+    graphs = (
+        Graph("d1_w3", 31, decode_capacity=1, width=3),
+        Graph("d1_w6", 38, decode_capacity=1, width=6),
+        Graph("d4_w3", 34, decode_capacity=4, width=3),
+        Graph("d4_w6", 41, decode_capacity=4, width=6),
+    )
+    # Conditional per-step acceptance giving cumulative survival [0.70, 0.45, 0.25, 0.20, 0.15]:
+    # E(3)=2.15 (69.4 tok/s at 31ms), E(6)=2.75 (72.4 tok/s at 38ms).
+    acceptance = (0.70, 0.45 / 0.70, 0.25 / 0.45, 0.20 / 0.25, 0.15 / 0.20)
+    policy = UtilityScheduler(Value(64), UtilityConfig(16, 4, 100, 0.1, "service"))
+    solo = [View("d0", 0, 512, acceptance)]
+    assert policy.choose(solo, graphs, 0).graph.name == "d1_w6"
+    batch = [View(f"d{i}", 0, 512, acceptance) for i in range(4)]
+    assert policy.choose(batch, graphs, 0).graph.name == "d4_w6"
 
 
 @pytest.mark.parametrize("count", [5, 16])
@@ -309,17 +330,24 @@ def test_age_continuation_satisfies_the_reference_poisson_equation():
     values = (3., 7., 11.)
     cost = (0.2, 0.7)
     mean = sum(p * t for p, t in zip(probabilities, durations))
-    second = sum(p * t * t for p, t in zip(probabilities, durations))
-    references = [mean / sum(p * s[i] for p, s in zip(probabilities, served)) for i in range(2)]
+    references = [
+        sum(p * t for p, t, s in zip(probabilities, durations, served) if not s[i])
+        / sum(p for p, s in zip(probabilities, served) if s[i])
+        for i in range(2)
+    ]
     expected_rate = sum(p * v for p, v in zip(probabilities, values)) / mean
-    expected_rate -= sum(c * (second / (2 * mean) + ref / mean * sum(
-        p * t for p, t, s in zip(probabilities, durations, served) if not s[i]))
-        for i, (c, ref) in enumerate(zip(cost, references)))
+    expected_rate -= sum(
+        c * sum(p * (t * t / 2 + ref * t) for p, t, s in zip(probabilities, durations, served) if not s[i]) / mean
+        for i, (c, ref) in enumerate(zip(cost, references))
+    )
     for ages in ((0., 0.), (0., 1000.), (53., 7.)):
         before = -sum(c * ref * age for c, ref, age in zip(cost, references, ages))
         reward = 0
         for p, t, s, v in zip(probabilities, durations, served, values):
-            immediate = v - sum(c * (age * t + t * t / 2) for c, age in zip(cost, ages))
+            immediate = v - sum(
+                c * (age * t + t * t / 2)
+                for c, age, selected in zip(cost, ages, s) if not selected
+            )
             after = -sum(c * ref * (0 if selected else age + t)
                          for c, ref, age, selected in zip(cost, references, ages, s))
             reward += p * (immediate + after - before)

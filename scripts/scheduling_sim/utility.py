@@ -133,8 +133,11 @@ class UtilityScheduler:
         self.ages.clear()
         measured = catalog if known_graphs is None else tuple(g for g in catalog if g.name in known_graphs)
         decoding = sum(not view.remaining_prefill for view in views)
-        reference_ms = min((decoding * graph.duration_ms / min(decoding, graph.decode_capacity)
-                            for graph in measured if decoding and graph.decode_capacity), default=0.0)
+        reference = min(
+            ((graph.duration_ms / min(decoding, graph.decode_capacity), -min(decoding, graph.decode_capacity))
+             for graph in measured if decoding and graph.decode_capacity),
+            default=None,
+        )
         for view in views:
             actions = candidates([view], catalog, self.value)
             if not actions:
@@ -142,7 +145,7 @@ class UtilityScheduler:
             observed = [a for a in actions if known_graphs is None or a.graph.name in known_graphs]
             token_rate = max(((a.lanes[0].prefill + a.lanes[0].expected_output) / a.graph.duration_ms
                               for a in observed), default=0.0)
-            delivery_rate = max((1 / a.graph.duration_ms for a in observed), default=0.0) if not view.remaining_prefill else 0
+            has_delivery = (not view.remaining_prefill and any(a.graph.duration_ms > 0 for a in observed))
             if view.name not in self.prices:
                 self.prices[view.name] = RequestPrices(None, None, view.weight)
             prices = self.prices[view.name]
@@ -152,19 +155,22 @@ class UtilityScheduler:
                     prices.tokens = ServicePrice.initial(
                         self.config.token_fairness * view.weight, token_rate, len(views))
                 prices.tokens.rebase(token_rate)
-            if delivery_rate:
+            if has_delivery and reference is not None:
+                per_delivery_ms, neg_served = reference
+                served = -neg_served
+                served_share = served / decoding
+                excluded_wait_ms = (decoding - served) * per_delivery_ms
                 self._delivery_normalizers.add(view.name)
                 if prices.deliveries is None:
                     prices.deliveries = ServicePrice.initial(
-                        self.config.delivery_fairness * view.weight, delivery_rate, 1)
-                    prices.deliveries.log_fraction = -log(reference_ms * delivery_rate)
-                prices.deliveries.rebase(delivery_rate)
-                self._references[view.name] = reference_ms
-            reference = self._references.get(view.name)
-            if not view.remaining_prefill and reference is not None and (
-                    delivery_rate or not mask_unknown_prices):
+                        self.config.delivery_fairness * view.weight, 1.0, 1)
+                    prices.deliveries.log_fraction = log(served_share)
+                self._references[view.name] = excluded_wait_ms
+            reference_wait = self._references.get(view.name)
+            if not view.remaining_prefill and reference_wait is not None and (
+                    has_delivery or not mask_unknown_prices):
                 self.ages[view.name] = (now_ms - view.last_service_ms,
-                                       reference, view.weight)
+                                       reference_wait, view.weight)
         self.log_scale = max([0.0, log(self.value.decode_value),
                              log(self.config.age_price) if self.config.age_price else float("-inf"),
                              *(price.log_price - log(price.maximum_rate)
@@ -176,9 +182,6 @@ class UtilityScheduler:
         work = exp(-self.log_scale) * lane.useful_work(self.value)
         if prices.tokens is not None and (not self._mask_unknown_prices or lane.name in self._token_normalizers):
             work += prices.tokens.value(lane.prefill + lane.expected_output, self.log_scale)
-        if prices.deliveries is not None and lane.expected_output > 0 and (
-                not self._mask_unknown_prices or lane.name in self._delivery_normalizers):
-            work += prices.deliveries.value(1, self.log_scale)
         return work
 
     def score(self, action: Action, *, preceding_ms: float = 0.0) -> float:
@@ -187,17 +190,23 @@ class UtilityScheduler:
             raise ValueError("prerequisite duration must be finite and nonnegative")
         duration = preceding_ms + action.graph.duration_ms
         graph = replace(action.graph, duration_ms=duration)
-        reward = sum(self.action_lane_value(lane, graph) for lane in action.lanes)
+        reward = sum(self.action_lane_value(lane, graph, preceding_ms=preceding_ms) for lane in action.lanes)
         reward -= (exp(-self.log_scale) * self.config.age_price * duration * duration / 2
                    * sum(w for _, _, w in self.ages.values()))
         return reward / duration
 
-    def action_lane_value(self, lane: Lane, graph: Graph) -> float:
+    def action_lane_value(self, lane: Lane, graph: Graph, *, preceding_ms: float = 0.0) -> float:
         reward = self.lane_value(lane)
+        horizon = graph.duration_ms
+        service = max(0.0, horizon - preceding_ms)
+        prices = self.prices[lane.name]
+        if prices.deliveries is not None and lane.expected_output > 0 and service > 0 and (
+                not self._mask_unknown_prices or lane.name in self._delivery_normalizers):
+            reward += prices.deliveries.value(service, self.log_scale)
         if lane.name in self.ages and lane.expected_output > 0:
-            age, reference, weight = self.ages[lane.name]
-            reward += (exp(-self.log_scale) * self.config.age_price * weight * reference
-                       * (age + graph.duration_ms))
+            age, excluded_wait, weight = self.ages[lane.name]
+            reward += exp(-self.log_scale) * self.config.age_price * weight * (
+                excluded_wait * (age + horizon) + service * (age + (horizon + preceding_ms) / 2))
         return reward
 
     def choose(self, views: list[View], catalog: tuple[Graph, ...], now_ms: float = 0.0) -> Action:
@@ -219,8 +228,9 @@ class UtilityScheduler:
                                       self.config.adaptation_ms,
                                       history=self.config.rate_history)
             if prices.deliveries is not None and (not self._mask_unknown_prices or name in self._delivery_normalizers):
-                prices.deliveries.observe(duration_ms, float(output > 0), self.config.adaptation_ms,
+                prices.deliveries.observe(duration_ms, duration_ms if output > 0 else 0.0,
+                                          self.config.adaptation_ms,
                                           history=self.config.rate_history)
             elif output and prices.deliveries is None:
                 prices.deliveries = ServicePrice.initial(
-                    self.config.delivery_fairness * prices.weight, 1 / duration_ms, 1)
+                    self.config.delivery_fairness * prices.weight, 1.0, 1)
