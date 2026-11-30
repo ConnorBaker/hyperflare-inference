@@ -14,7 +14,7 @@ except ImportError:
     # The forward pickler imports this module on Windows; descriptor passing is POSIX-only.
     DupFd = None
 
-from b12x.comm.pcie._cuda_ipc import CudaRTLibrary
+from b12x.comm.pcie import CudaRTLibrary
 
 
 class _Location(C.Structure):
