@@ -3279,13 +3279,19 @@ pub(crate) fn capture_rank(
     let mut downloader = Downloader::new(&cuda)?;
     for (index, (name, image)) in modules.into_iter().enumerate() {
         let file = format!("module-{index}.cubin");
-        let exported = cubin::strip_debug(&image)?;
+        let keep_functions: BTreeSet<&str> = output.index.ranks[0]
+            .functions
+            .iter()
+            .filter(|f| f.module == name)
+            .map(|f| f.symbol.as_str())
+            .collect();
+        let exported = cubin::strip_and_prune(&image, &keep_functions)?;
         module_bytes += exported.len() as u64;
         module_phase.advance_bytes(exported.len() as u64);
-        fs::write(stage.path.join(&file), exported)?;
+        fs::write(stage.path.join(&file), &exported)?;
         let mut globals = Vec::new();
         let Some(kernel) = kernels.iter().find(|k| k.module == name) else {
-            if !cubin::global_symbols(&image)?.is_empty() {
+            if !cubin::global_symbols(&exported)?.is_empty() {
                 return Err(invalid(format!(
                     "standalone module {name} declares globals without a captured kernel"
                 )));
@@ -3306,7 +3312,7 @@ pub(crate) fn capture_rank(
             &mut module,
             kernel.function as Handle
         )?;
-        for symbol in cubin::global_symbols(&image)? {
+        for symbol in cubin::global_symbols(&exported)? {
             let symbol_c = std::ffi::CString::new(symbol.clone())?;
             let (mut address, mut size) = (0u64, 0usize);
             cu!(
