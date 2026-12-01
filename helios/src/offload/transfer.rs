@@ -160,9 +160,9 @@ pub(crate) fn expand(
     }
     if let Some((slot, slots)) = &job.row {
         let index = u64::from(slot.0);
-        if index >= geometry.row_capacity {
+        if index == 0 || index >= geometry.row_capacity {
             return Err(invalid(format!(
-                "state slot {index} is outside the cache's {} rows",
+                "state slot {index} is outside the cache's live rows 1..{}",
                 geometry.row_capacity
             )));
         }
@@ -1168,6 +1168,29 @@ mod tests {
             )
             .is_err()
         );
+        let mut null_slot = job(Direction::Out);
+        null_slot.row = Some((StateSlotId(0), vec![0x30000]));
+        assert!(
+            expand(
+                &ranks[0],
+                &layout.ranks[0],
+                None,
+                &null_slot,
+                &mut descriptors
+            )
+            .is_err()
+        );
+        null_slot.direction = Direction::In;
+        assert!(
+            expand(
+                &ranks[0],
+                &layout.ranks[0],
+                None,
+                &null_slot,
+                &mut descriptors
+            )
+            .is_err()
+        );
         let mut null_slab = job(Direction::In);
         null_slab.pages[0].1 = 0;
         assert!(
@@ -1692,12 +1715,19 @@ mod tests {
             "row {target_slot} differs from row {source_slot}"
         );
 
-        for (id, slot) in [(capacity, 0), (0, rank.row_capacity as u32)] {
+        for (index, (id, slot)) in [
+            (capacity, 1),
+            (0, 0),
+            (0, rank.row_capacity as u32),
+        ]
+        .into_iter()
+        .enumerate()
+        {
             transfers
                 .submit(Job {
                     codec: None,
                     replication: Default::default(),
-                    id: JobId(3 + u64::from(slot != 0)),
+                    id: JobId(3 + index as u64),
                     window: 0,
                     direction: Direction::Out,
                     pages: vec![(PageId(id), page_slabs[0])],
