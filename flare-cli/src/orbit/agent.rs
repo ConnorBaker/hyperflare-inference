@@ -473,6 +473,59 @@ fn verify_core(primary: &Path, rank: Option<usize>, publisher: &Publisher) -> Re
     Ok(())
 }
 
+type SpawnRequest = (Command, mpsc::SyncSender<std::io::Result<std::process::Child>>);
+
+/// Persistent thread that forks rank processes on behalf of per-connection RPC handlers.
+///
+/// Linux `PR_SET_PDEATHSIG` fires when the spawning thread exits, not only when the parent
+/// process exits. Spawning ranks from a dedicated thread owned by `Agent` keeps detached ranks
+/// alive after the controller's `RUN` session disconnects while still delivering `SIGTERM` if
+/// the agent process dies.
+struct RankSpawner {
+    state: Mutex<Option<(mpsc::Sender<SpawnRequest>, thread::JoinHandle<()>)>>,
+}
+
+impl RankSpawner {
+    fn new() -> Self {
+        Self {
+            state: Mutex::new(None),
+        }
+    }
+
+    fn spawn(&self, command: Command) -> std::io::Result<std::process::Child> {
+        let tx = {
+            let mut guard = self.state.lock().unwrap();
+            if guard.is_none() {
+                let (tx, rx) = mpsc::channel::<SpawnRequest>();
+                let handle = thread::Builder::new()
+                    .name("orbit-rank-spawner".into())
+                    .spawn(move || {
+                        while let Ok((mut command, reply)) = rx.recv() {
+                            let _ = reply.send(command.spawn());
+                        }
+                    })?;
+                *guard = Some((tx, handle));
+            }
+            guard.as_ref().unwrap().0.clone()
+        };
+        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+        tx.send((command, reply_tx))
+            .map_err(|_| std::io::Error::other("orbit rank spawner stopped"))?;
+        reply_rx
+            .recv()
+            .map_err(|_| std::io::Error::other("orbit rank spawner exited"))?
+    }
+}
+
+impl Drop for RankSpawner {
+    fn drop(&mut self) {
+        if let Some((tx, handle)) = self.state.get_mut().unwrap_or_else(|e| e.into_inner()).take() {
+            drop(tx);
+            let _ = handle.join();
+        }
+    }
+}
+
 pub struct Agent {
     pub dir: AgentDir,
     pub key: Key,
@@ -489,6 +542,7 @@ pub struct Agent {
     pins: Pins,
     /// Groups started by this agent, oldest first; finished ones are retained up to a limit.
     groups: Mutex<Vec<Arc<Group>>>,
+    spawner: RankSpawner,
     verifier: Verifier,
     gpus: Gpus,
     /// The GPU inventory the sampler last read, with the Unix millisecond it was read.
@@ -680,6 +734,7 @@ impl Agent {
             executable: std::env::current_exe()?,
             pins: Pins::default(),
             groups: Mutex::new(Vec::new()),
+            spawner: RankSpawner::new(),
             verifier,
             gpus,
             sampled_gpus: Mutex::new(None),
@@ -2126,8 +2181,9 @@ fn run(agent: &Arc<Agent>, request: &Value) -> Result<Arc<Group>, Failure> {
             Ok(())
         });
     }
-    let mut child = command
-        .spawn()
+    let mut child = agent
+        .spawner
+        .spawn(command)
         .map_err(|e| format!("cannot start {}: {e}", binary.display()))?;
     let core_display = core
         .as_ref()
@@ -4681,5 +4737,51 @@ pub mod tests {
             ),
             "{quoted}"
         );
+    }
+
+    #[test]
+    fn detached_rank_survives_controller_session_disconnect() {
+        let harness = harness(35);
+        let mut session = pair_accept_first(&harness);
+        let script = "#!/bin/sh\necho ready\nexec sleep 30\n";
+        let bin_name = cache::binary_name(script.as_bytes());
+        put(&mut session, "binary", &bin_name, script.as_bytes(), None);
+        put(
+            &mut session,
+            "core",
+            "export-13/model.safetensors",
+            b"fixture bytes",
+            None,
+        );
+        let grant = grant_on_gpus(
+            &harness,
+            "detached-rank",
+            &["GPU-aaaaaaaa-0000-0000-0000-000000000000"],
+        );
+        let mut run_sess = connect(&harness, &harness.controller);
+        run_sess
+            .request(frame::RUN, &run_request(&grant, 0, &bin_name))
+            .unwrap();
+        let (kind, body) = run_sess.read_frame().unwrap();
+        assert_eq!(kind, frame::LOG);
+        assert_eq!(String::from_utf8_lossy(&body).trim(), "ready");
+        // Drop the RUN session so its per-connection agent thread exits.
+        drop(run_sess);
+        thread::sleep(Duration::from_millis(300));
+        let mut check_sess = connect(&harness, &harness.controller);
+        let status: Value =
+            serde_json::from_slice(&check_sess.request(frame::STATUS, &json!({})).unwrap())
+                .unwrap();
+        let group = status["groups"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|g| g["name"] == "detached-rank")
+            .expect("detached-rank group present");
+        assert_eq!(group["running"], true, "{status}");
+        assert!(group["exit"].is_null(), "{status}");
+        check_sess
+            .request(frame::STOP, &json!({"group": "detached-rank"}))
+            .unwrap();
     }
 }
