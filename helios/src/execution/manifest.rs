@@ -437,6 +437,10 @@ pub struct ExecutionManifest {
     pub input_frame_bytes: usize,
     pub buffers: Vec<BufferDescriptor>,
     pub graphs: Vec<GraphDescriptor>,
+    /// True for each graph index whose reconstructed CUDA graph contains at least
+    /// one `Node::Copy` endpoint in peer memory (`Memory::Peer`). Empty when not
+    /// populated (e.g. non-core manifests); absent entries default to `false`.
+    pub peer_copy_graphs: Vec<bool>,
     pub tuning_graphs: Vec<TuningGraphDescriptor>,
     /// Optional dedicated persistent worker graphs launched once after startup tuning.
     pub persistent_workers: Vec<PersistentWorkerDescriptor>,
@@ -835,6 +839,12 @@ impl ExecutionManifest {
             }
         }
         self.validate_tuning()?;
+        if !self.peer_copy_graphs.is_empty() && self.peer_copy_graphs.len() != self.graphs.len() {
+            return Err(Error::execution(
+                ExecutionError::Manifest,
+                "peer_copy_graphs length must match graphs when populated",
+            ));
+        }
         let mut names = HashSet::new();
         let mut host_spans = HashMap::<&str, (usize, usize)>::new();
         for graph in &self.graphs {
