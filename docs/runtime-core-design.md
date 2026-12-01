@@ -111,9 +111,12 @@ granularity. Reservations without retained allocations are omitted. Only their
 live byte spans are considered for payload storage; page gaps are zero. Before
 copying, the exporter checks that each external allocation belongs to the
 serving context. On Linux integrated GPUs, preparation reserves the low address
-window through 256 GiB without physical backing. Windows retains the driver's
-low allocation pool. Export on either integrated platform rejects reachable
-external device storage below 256 GiB, where context mappings can prevent replay.
+window through its external device floor (`CoreStorage.EXTERNAL_FLOOR`: 256 GiB
+by default, or 36 GiB for integrated GA10B / SM 8.7's default 128 GiB VMM layout
+with a 72 GiB device base and 48 GiB reservation) without physical backing.
+Windows retains the driver's low allocation pool. Export on either integrated
+platform rejects reachable external device storage below that floor, where
+context mappings can prevent replay.
 
 The model exporter retains allocations reachable from graph arguments, copy
 and memset endpoints, module globals, native execution buffers, and declared
