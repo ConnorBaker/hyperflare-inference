@@ -1164,6 +1164,17 @@ impl ServingOptions {
         if self.verify_weights {
             options.push("--verify-weights".into());
         }
+        if !self.hub.tensor_parallel.is_empty() {
+            options.extend([
+                "--tensor-parallel".into(),
+                self.hub
+                    .tensor_parallel
+                    .iter()
+                    .map(u32::to_string)
+                    .collect::<Vec<_>>()
+                    .join(","),
+            ]);
+        }
         if let Some(n) = self.max_concurrency {
             options.extend(["--max-concurrency".into(), n.to_string()]);
         }
@@ -2582,6 +2593,50 @@ mod cache_cli_tests {
         assert!(
             Cli::try_parse_from(["flare", "parallax", "--json", "--plain"]).is_err(),
             "--json and --plain must conflict"
+        );
+    }
+
+    #[test]
+    fn rank_options_forward_tensor_parallel() {
+        use clap::{CommandFactory, FromArgMatches};
+        let cli = Cli::try_parse_from([
+            "flare",
+            "run",
+            "model.safetensors",
+            "--tensor-parallel",
+            "2",
+        ])
+        .unwrap();
+        let Command::Run(run) = cli.command else {
+            panic!("expected run");
+        };
+        assert_eq!(run.rank_options(), vec!["--tensor-parallel", "2"]);
+
+        let matches = Cli::command()
+            .try_get_matches_from([
+                "flare",
+                "orbit",
+                "run",
+                "model.safetensors",
+                "--tensor-parallel",
+                "4",
+            ])
+            .unwrap();
+        let cli = Cli::from_arg_matches(&matches).unwrap();
+        let Command::Orbit(orbit) = cli.command else {
+            panic!("expected orbit");
+        };
+        let OrbitCommand::Run(run) = orbit.command else {
+            panic!("expected orbit run");
+        };
+        let run_matches = matches
+            .subcommand_matches("orbit")
+            .unwrap()
+            .subcommand_matches("run")
+            .unwrap();
+        assert_eq!(
+            run.rank_options(run_matches),
+            vec!["--tensor-parallel", "4"]
         );
     }
 }
