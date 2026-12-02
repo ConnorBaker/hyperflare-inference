@@ -697,6 +697,8 @@ fn reasoning_budget_injects_content_headers_close_tail_and_accounts_for_capacity
             kind: ToolParserKind::TmlJson,
             wrapping_newlines: 0,
             tag_separator: String::new(),
+            open: String::new(),
+            close: String::new(),
         });
         ReasoningCut {
             close: vec![end_tok, model_tok, text_tok],
@@ -913,6 +915,8 @@ fn reasoning_budget_does_not_inject_a_close_inside_a_tool_call() {
             kind: ToolParserKind::QwenCoder,
             wrapping_newlines: 0,
             tag_separator: String::new(),
+            open: String::new(),
+            close: String::new(),
         });
         let mut body = json!({"messages":[{"role":"user","content":"a"}],
             "max_tokens":8,"thinking_token_budget":budget,"add_generation_prompt":true,
@@ -4587,6 +4591,8 @@ async fn disabled_parallel_calls_complete_http_and_stop_decoding() {
             let mut fixture = Fixture::reasoning();
             fixture.config.contract.frontend.tools = Some(ToolParser {
                 kind: ToolParserKind::QwenCoder, wrapping_newlines: 0, tag_separator: String::new(),
+                open: String::new(),
+                close: String::new(),
             });
             let samples = ["</think>", "<tool_call>", "<function=lookup>",
                 "<parameter=n>", "c", "</parameter>", "</function>", "</tool_call>",
@@ -4757,6 +4763,8 @@ async fn responses_http_generate_echoes_tools_and_text_format_across_lifecycle()
             kind: ToolParserKind::QwenCoder,
             wrapping_newlines: 0,
             tag_separator: String::new(),
+            open: String::new(),
+            close: String::new(),
         });
         for graph in &mut fixture.config.contract.graphs {
             graph.inputs.retain(|binding| {
@@ -8094,6 +8102,8 @@ fn content_header_envelope_enters_speculative_reasoning_after_header_and_returns
         kind: crate::model::contract::ToolParserKind::TmlJson,
         wrapping_newlines: 0,
         tag_separator: String::new(),
+        open: String::new(),
+        close: String::new(),
     });
     let tok = fixture.frontend.tokenizer();
     let id = |s: &str| tok.token_to_id(s).unwrap();

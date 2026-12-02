@@ -285,8 +285,10 @@ pattern matches the admission plan's prefix-history value.
 Tool parsers, reasoning parsers, image preparation, and image layouts each have
 an independent enum selector. Implementations are reusable syntax or image
 algorithms, not model identities. Qwen Coder function tags, GLM argument tags,
-and DSML tool syntax may be paired independently with think-tag reasoning.
-XTML think reasoning requires the XTML tool parser.
+DSML, and tagged JSON (`TAGGED_JSON`, parameterized by contract `open` and
+`close` delimiters) tool syntax may be paired independently with think-tag
+reasoning (`THINK_TAGS`, parameterized by any nonempty distinct `open` and
+`close` delimiters). XTML think reasoning requires the XTML tool parser.
 Wrapping newlines, tag separators, assistant boundaries, and reasoning terminal
 markers are explicit syntax data. A reasoning terminal marker must be the
 declared tool syntax's opener. Reasoning delimiters that the frontend tokenizer

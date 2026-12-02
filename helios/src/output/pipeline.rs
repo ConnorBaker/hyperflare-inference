@@ -51,6 +51,7 @@ pub enum OutputPipeline {
     Tml(super::tml::TmlOutput),
     MiniMaxXml(TaggedOutput<super::minimax_xml::MiniMaxXml>),
     GemmaCall(TaggedOutput<super::gemma_call::GemmaCall>),
+    TaggedJson(TaggedOutput<super::tagged_json::TaggedJson>),
     Text(TaggedOutput<PlainText>),
 }
 
@@ -81,6 +82,7 @@ macro_rules! dispatch {
             OutputPipeline::Tml($parser) => $body,
             OutputPipeline::MiniMaxXml($parser) => $body,
             OutputPipeline::GemmaCall($parser) => $body,
+            OutputPipeline::TaggedJson($parser) => $body,
             OutputPipeline::Text($parser) => $body,
         }
     };
@@ -122,6 +124,14 @@ impl OutputPipeline {
             Some((ToolParserKind::GemmaCall, _, _)) => Self::GemmaCall(
                 TaggedOutput::new(config.content).with_reasoning(reasoning, &config.control_tokens),
             ),
+            Some((ToolParserKind::TaggedJson, _, _)) => {
+                let tool = config.syntax.tools.as_ref().unwrap();
+                Self::TaggedJson(
+                    TaggedOutput::new(config.content)
+                        .with_tool_delimiters(&tool.open, &tool.close)
+                        .with_reasoning(reasoning, &config.control_tokens),
+                )
+            }
             None => Self::Text(
                 TaggedOutput::new(config.content).with_reasoning(reasoning, &config.control_tokens),
             ),
@@ -138,7 +148,8 @@ impl OutputPipeline {
                 | ToolParserKind::QwenCoder
                 | ToolParserKind::GlmArgumentTags
                 | ToolParserKind::MiniMaxXml
-                | ToolParserKind::GemmaCall,
+                | ToolParserKind::GemmaCall
+                | ToolParserKind::TaggedJson,
             )
             | None => true,
         }
@@ -154,7 +165,8 @@ impl OutputPipeline {
             | ToolParserKind::GlmArgumentTags
             | ToolParserKind::Dsml
             | ToolParserKind::MiniMaxXml
-            | ToolParserKind::GemmaCall => &[],
+            | ToolParserKind::GemmaCall
+            | ToolParserKind::TaggedJson => &[],
         }
     }
 
@@ -184,6 +196,7 @@ impl OutputPipeline {
                 .concat(),
                 ToolParserKind::MiniMaxXml => dialect::<super::minimax_xml::MiniMaxXml>(),
                 ToolParserKind::GemmaCall => dialect::<super::gemma_call::GemmaCall>(),
+                ToolParserKind::TaggedJson => vec![tools.open.as_str(), tools.close.as_str()],
                 ToolParserKind::Dsml => super::dsml::CONTROL_MARKERS.to_vec(),
                 ToolParserKind::Xtml => Self::envelope_markers(ToolParserKind::Xtml).to_vec(),
                 ToolParserKind::Atem => Self::envelope_markers(ToolParserKind::Atem).to_vec(),
@@ -233,9 +246,11 @@ impl OutputPipeline {
                     .content
                     .start
                     .eq(&super::tagged::OutputStart::Reasoning)
-                    .then_some("<|close|>think<|sep|><|open|>response<|sep|>"),
-                tool: (!config.content.tools.is_empty())
-                    .then_some((super::xtml::TOOLS_OPEN, super::xtml::TOOLS_CLOSE)),
+                    .then_some("<|close|>think<|sep|><|open|>response<|sep|>".into()),
+                tool: (!config.content.tools.is_empty()).then_some((
+                    super::xtml::TOOLS_OPEN.into(),
+                    super::xtml::TOOLS_CLOSE.into(),
+                )),
                 function: None,
                 tool_ends_reasoning: false,
                 response: Some(("", super::xtml::RESPONSE_CLOSE)),
@@ -248,10 +263,25 @@ impl OutputPipeline {
             Some((ToolParserKind::GemmaCall, _, _)) => {
                 TaggedOutput::<super::gemma_call::GemmaCall>::grammar_envelope(&config.content)
             }
+            Some((ToolParserKind::TaggedJson, _, _)) => {
+                let tool = config.syntax.tools.as_ref().unwrap();
+                Some(crate::grammar::OutputEnvelope {
+                    recipient: None,
+                    reasoning_end: (config.content.start == super::tagged::OutputStart::Reasoning)
+                        .then_some("</think>".into()),
+                    tool: (!config.content.tools.is_empty())
+                        .then_some((tool.open.clone().into(), tool.close.clone().into())),
+                    function: None,
+                    tool_ends_reasoning: false,
+                    response: None,
+                    message_close: None,
+                    tool_body_start: config.content.start == super::tagged::OutputStart::ToolBody,
+                })
+            }
             None => Some(crate::grammar::OutputEnvelope {
                 recipient: None,
                 reasoning_end: (config.content.start == super::tagged::OutputStart::Reasoning)
-                    .then_some("</think>"),
+                    .then_some("</think>".into()),
                 tool: None,
                 function: None,
                 tool_ends_reasoning: false,
@@ -261,18 +291,22 @@ impl OutputPipeline {
             }),
         }?;
         if config.content.start == super::tagged::OutputStart::Reasoning {
-            match config.syntax.reasoning.as_ref().map(|r| r.kind) {
-                Some(ReasoningParserKind::MmThink) => envelope.reasoning_end = Some("</mm:think>"),
-                Some(ReasoningParserKind::ChannelThought) => {
-                    envelope.reasoning_end = Some("<channel|>")
+            if let Some(reasoning) = config.syntax.reasoning.as_ref() {
+                if !matches!(
+                    reasoning.kind,
+                    ReasoningParserKind::XtmlThink
+                        | ReasoningParserKind::RecipientHeaders
+                        | ReasoningParserKind::ContentHeaders
+                ) {
+                    envelope.reasoning_end = Some(reasoning.close.clone().into());
                 }
-                _ => {}
             }
         }
         envelope.tool_ends_reasoning = config.syntax.reasoning.as_ref().is_some_and(|r| {
             envelope
                 .tool
-                .is_some_and(|(open, _)| r.terminal_markers.iter().any(|m| m == open))
+                .as_ref()
+                .is_some_and(|(open, _)| r.terminal_markers.iter().any(|m| m == open.as_ref()))
         });
         Some(envelope)
     }
@@ -360,6 +394,8 @@ mod tests {
             kind: ToolParserKind::QwenCoder,
             wrapping_newlines: 0,
             tag_separator: String::new(),
+            open: String::new(),
+            close: String::new(),
         });
         let config = |syntax| OutputConfig {
             syntax,
@@ -389,6 +425,8 @@ mod tests {
                 kind: ToolParserKind::Dsml,
                 wrapping_newlines: 0,
                 tag_separator: separator.into(),
+                open: String::new(),
+                close: String::new(),
             });
             for boundary in ["</think>", opener] {
                 let mut parser = OutputPipeline::new(config(syntax.clone()));
@@ -427,6 +465,8 @@ mod tests {
             kind: ToolParserKind::QwenCoder,
             wrapping_newlines: 0,
             tag_separator: String::new(),
+            open: String::new(),
+            close: String::new(),
         });
         let tools = vec![json!({"type":"function","function":{"name":"lookup"}})];
         let result = run(
@@ -457,6 +497,8 @@ mod tests {
             kind: ToolParserKind::MiniMaxXml,
             wrapping_newlines: 0,
             tag_separator: String::new(),
+            open: String::new(),
+            close: String::new(),
         });
         syntax.reasoning = Some(ReasoningParser {
             kind: ReasoningParserKind::MmThink,
@@ -525,7 +567,8 @@ mod tests {
         assert_eq!(
             OutputPipeline::grammar_envelope(&config)
                 .unwrap()
-                .reasoning_end,
+                .reasoning_end
+                .as_deref(),
             Some("</mm:think>")
         );
         let mut parser = OutputPipeline::new(config.clone());
@@ -547,6 +590,8 @@ mod tests {
             kind: ToolParserKind::GemmaCall,
             wrapping_newlines: 0,
             tag_separator: String::new(),
+            open: String::new(),
+            close: String::new(),
         });
         syntax.reasoning = Some(ReasoningParser {
             kind: ReasoningParserKind::ChannelThought,
@@ -619,8 +664,14 @@ mod tests {
             },
         })
         .unwrap();
-        assert_eq!(envelope.reasoning_end, Some("<channel|>"));
-        assert_eq!(envelope.tool, Some(("<|tool_call>", "<tool_call|>")));
+        assert_eq!(envelope.reasoning_end.as_deref(), Some("<channel|>"));
+        assert_eq!(
+            envelope
+                .tool
+                .as_ref()
+                .map(|(open, close)| (open.as_ref(), close.as_ref())),
+            Some(("<|tool_call>", "<tool_call|>"))
+        );
         assert!(envelope.tool_ends_reasoning);
     }
 
@@ -792,6 +843,8 @@ mod tests {
             kind: ToolParserKind::MiniMaxXml,
             wrapping_newlines: 0,
             tag_separator: String::new(),
+            open: String::new(),
+            close: String::new(),
         });
         minimax.reasoning = Some(ReasoningParser {
             kind: ReasoningParserKind::MmThink,
@@ -829,6 +882,8 @@ mod tests {
             kind: ToolParserKind::GemmaCall,
             wrapping_newlines: 0,
             tag_separator: String::new(),
+            open: String::new(),
+            close: String::new(),
         });
         gemma.reasoning = Some(ReasoningParser {
             kind: ReasoningParserKind::ChannelThought,
@@ -947,6 +1002,8 @@ mod tests {
             kind: ToolParserKind::Xtml,
             wrapping_newlines: 0,
             tag_separator: String::new(),
+            open: String::new(),
+            close: String::new(),
         });
         syntax.reasoning = Some(ReasoningParser {
             kind: ReasoningParserKind::XtmlThink,
@@ -1236,6 +1293,8 @@ mod tests {
             kind: ToolParserKind::MiniMaxXml,
             wrapping_newlines: 0,
             tag_separator: String::new(),
+            open: String::new(),
+            close: String::new(),
         });
         minimax.reasoning = Some(ReasoningParser {
             kind: ReasoningParserKind::MmThink,
@@ -1282,6 +1341,8 @@ mod tests {
             kind: ToolParserKind::GemmaCall,
             wrapping_newlines: 0,
             tag_separator: String::new(),
+            open: String::new(),
+            close: String::new(),
         });
         syntax.reasoning = Some(ReasoningParser {
             kind: ReasoningParserKind::ChannelThought,
@@ -1460,6 +1521,8 @@ mod tests {
             kind: ToolParserKind::GemmaCall,
             wrapping_newlines: 0,
             tag_separator: String::new(),
+            open: String::new(),
+            close: String::new(),
         });
         gemma.reasoning = Some(ReasoningParser {
             kind: ReasoningParserKind::ChannelThought,
@@ -1490,6 +1553,91 @@ mod tests {
                 r#"{"n":1}"#,
                 "feed {feed}"
             );
+        }
+    }
+
+    #[test]
+    fn generic_think_tags_and_tagged_json_parse_custom_delimiters_and_grammar() {
+        use crate::output::tagged::OutputStart;
+        fn text(s: &str) -> (bool, &str) { (false, s) }
+        fn token(s: &str) -> (bool, &str) { (true, s) }
+        let mut syntax = crate::model::testing::metadata().frontend;
+        syntax.tools = Some(ToolParser {
+            kind: ToolParserKind::TaggedJson,
+            wrapping_newlines: 0,
+            tag_separator: String::new(),
+            open: "<ctrl3>".into(),
+            close: "<ctrl4>".into(),
+        });
+        syntax.reasoning = Some(ReasoningParser {
+            kind: ReasoningParserKind::ThinkTags,
+            open: "<ctrl1>".into(),
+            close: "<ctrl2>".into(),
+            wrapping_newlines: 0,
+            terminal_markers: vec!["<ctrl3>".into()],
+        });
+        let control = [(8, "<ctrl1>".to_owned()), (9, "<ctrl2>".to_owned())];
+        let tools = [json!({"function":{"name":"search","parameters":{"type":"object"}}})];
+
+        // Grammar envelope uses dynamic reasoning_end and tool delimiters.
+        let envelope = OutputPipeline::grammar_envelope(&OutputConfig {
+            syntax: syntax.clone(),
+            control_tokens: control.to_vec(),
+            content: TaggedConfig {
+                structured: true,
+                start: OutputStart::Reasoning,
+                tools: tools.to_vec(),
+            },
+        })
+        .unwrap();
+        assert_eq!(envelope.reasoning_end.as_deref(), Some("<ctrl2>"));
+        assert_eq!(
+            envelope
+                .tool
+                .as_ref()
+                .map(|(o, c)| (o.as_ref(), c.as_ref())),
+            Some(("<ctrl3>", "<ctrl4>"))
+        );
+        assert!(envelope.tool_ends_reasoning);
+
+        // Literal `<ctrl2>` without its control token stays inside reasoning; real token 9 closes it.
+        for feed in 0..3 {
+            let message = delimited_by(
+                &syntax,
+                &control,
+                OutputStart::Reasoning,
+                &tools,
+                &[
+                    text("Quote <ctrl2> inside thought."),
+                    token("<ctrl2>"),
+                    text(r#"Answer<ctrl3>{"name":"search","arguments":{"q":"ok"}}<ctrl4>"#),
+                ],
+                feed,
+            );
+            assert_eq!(message["reasoning_content"], "Quote <ctrl2> inside thought.");
+            assert_eq!(message["content"], "Answer");
+            let calls = message["tool_calls"].as_array().unwrap();
+            assert_eq!(calls.len(), 1);
+            assert_eq!(calls[0]["function"]["name"], "search");
+            assert_eq!(calls[0]["function"]["arguments"], r#"{"q":"ok"}"#);
+        }
+
+        // Direct `<ctrl3>` from reasoning closes reasoning and emits the tool call.
+        for feed in 0..3 {
+            let message = delimited_by(
+                &syntax,
+                &control,
+                OutputStart::Reasoning,
+                &tools,
+                &[text(r#"Plan.<ctrl3>{"name":"search","arguments":{"q":"x"}}<ctrl4>"#)],
+                feed,
+            );
+            assert_eq!(message["reasoning_content"], "Plan.");
+            assert!(message["content"].is_null());
+            let calls = message["tool_calls"].as_array().unwrap();
+            assert_eq!(calls.len(), 1);
+            assert_eq!(calls[0]["function"]["name"], "search");
+            assert_eq!(calls[0]["function"]["arguments"], r#"{"q":"x"}"#);
         }
     }
 }
