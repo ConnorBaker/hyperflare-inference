@@ -114,8 +114,12 @@ def frontend(*, tools, assistant_marker, message_end_markers, prefix_boundary, w
              tag_separator="", tool_open="", tool_close="", reasoning_open="<think>",
              reasoning_close="</think>", terminal_markers=(), image_preparation=None,
              image_layout=None, position_dimensions=0, rejected_tokens=(), image_tokens=None):
+    if bool(tool_open) != bool(tool_close):
+        raise ValueError("tool_open and tool_close must either both be nonempty or both be empty")
+    if tool_open and tool_open == tool_close:
+        raise ValueError("tool_open and tool_close must be distinct")
     tool_spec = dict(kind=tools, wrapping_newlines=wrapping_newlines, tag_separator=tag_separator)
-    if tool_open or tool_close:
+    if tool_open:
         tool_spec["open"] = tool_open
         tool_spec["close"] = tool_close
     return dict(tools=tool_spec,

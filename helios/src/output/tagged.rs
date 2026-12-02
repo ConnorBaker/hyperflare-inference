@@ -35,6 +35,9 @@ pub trait ToolDialect {
     const CLOSE: &'static str;
     const FUNCTION: Option<(&'static str, &'static str)> = None;
     const TOOL_ENDS_REASONING: bool = false;
+    /// True when the entire tool body is a single JSON value, so `TaggedTools` tracks
+    /// JSON string boundaries incrementally in O(n) rather than rescanning from byte 0.
+    const JSON_BODY: bool = false;
     fn parse(body: &str, tools: &[Value]) -> Result<Vec<(String, String)>>;
     /// `None` means the apparent closing tag is text inside a JSON string.
     fn parse_candidate(body: &str, tools: &[Value]) -> Result<Option<Vec<(String, String)>>> {
@@ -230,6 +233,18 @@ enum EosDecision {
     ParseEos,
 }
 
+fn advance_json_string(bytes: &[u8], in_string: &mut bool, escaped: &mut bool) {
+    for &b in bytes {
+        if *escaped {
+            *escaped = false;
+        } else if *in_string && b == b'\\' {
+            *escaped = true;
+        } else if b == b'"' {
+            *in_string = !*in_string;
+        }
+    }
+}
+
 fn select_candidate(
     outer: Option<usize>,
     outer_len: usize,
@@ -326,11 +341,31 @@ impl<D: ToolDialect> ToolCallParser for TaggedTools<D> {
             ) else {
                 return Ok(Progress::default());
             };
-            let end = self.search_from + end;
-            self.search_from += consumed;
+            let prev = self.search_from;
+            let end = prev + end;
+            self.search_from = prev + consumed;
+            if D::JSON_BODY {
+                advance_json_string(
+                    &self.buffer.as_bytes()[prev..end],
+                    &mut self.in_json_string,
+                    &mut self.escaped,
+                );
+                if self.in_json_string {
+                    // Advance across the skipped delimiter bytes too so `(in_json_string, escaped)`
+                    // remains exact at `self.search_from` even if `self.close` contains `\` or `"`.
+                    advance_json_string(
+                        &self.buffer.as_bytes()[end..self.search_from],
+                        &mut self.in_json_string,
+                        &mut self.escaped,
+                    );
+                    continue;
+                }
+            }
             if let Some(calls) = D::parse_candidate(&self.buffer[..end], &self.tools)? {
                 self.buffer.drain(..self.search_from);
                 self.search_from = 0;
+                self.in_json_string = false;
+                self.escaped = false;
                 self.outer_closed = outer_closed;
                 break calls;
             }
@@ -987,15 +1022,7 @@ pub(super) fn container_parameter<'a>(
         Some(Ok(value)) => Ok(Some((value, trimmed[stream.byte_offset()..].trim_start()))),
         Some(Err(e)) if e.is_eof() => {
             let (mut quoted, mut escaped) = (false, false);
-            for b in trimmed.bytes() {
-                if escaped {
-                    escaped = false;
-                } else if quoted && b == b'\\' {
-                    escaped = true;
-                } else if b == b'"' {
-                    quoted = !quoted;
-                }
-            }
+            advance_json_string(trimmed.as_bytes(), &mut quoted, &mut escaped);
             if quoted { Err(InJsonString) } else { Ok(None) }
         }
         _ => Ok(None),

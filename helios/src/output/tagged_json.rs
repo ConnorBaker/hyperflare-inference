@@ -11,27 +11,6 @@ use serde_json::Value;
 
 pub struct TaggedJson;
 
-/// Returns true when scanning `text` ends inside an unclosed JSON string literal,
-/// meaning an apparent closing delimiter appeared inside a string value.
-fn ends_in_json_string(text: &str) -> bool {
-    let mut in_string = false;
-    let mut escaped = false;
-    for byte in text.bytes() {
-        if in_string {
-            if escaped {
-                escaped = false;
-            } else if byte == b'\\' {
-                escaped = true;
-            } else if byte == b'"' {
-                in_string = false;
-            }
-        } else if byte == b'"' {
-            in_string = true;
-        }
-    }
-    in_string
-}
-
 impl TaggedJson {
     fn parse_body(body: &str, tools: &[Value], eos: bool) -> Result<Vec<(String, String)>> {
         let trimmed = body.trim();
@@ -75,16 +54,10 @@ impl super::tagged::ToolDialect for TaggedJson {
     const TRIM_NEWLINES: bool = false;
     const OPEN: &'static str = "";
     const CLOSE: &'static str = "";
+    const JSON_BODY: bool = true;
 
     fn parse(body: &str, tools: &[Value]) -> Result<Vec<(String, String)>> {
         Self::parse_body(body, tools, false)
-    }
-
-    fn parse_candidate(body: &str, tools: &[Value]) -> Result<Option<Vec<(String, String)>>> {
-        if ends_in_json_string(body) {
-            return Ok(None);
-        }
-        Self::parse_body(body, tools, false).map(Some)
     }
 
     fn parse_eos(body: &str, tools: &[Value]) -> Result<Vec<(String, String)>> {
@@ -176,5 +149,40 @@ mod tests {
             vec![("ping".into(), "{}".into())]
         );
         assert!(TaggedJson::parse_eos(r#"{"name":"ping","arguments":{}}"#, &strict).is_err());
+    }
+
+    #[test]
+    fn incremental_json_scan_handles_escapes_and_many_embedded_closers() {
+        let tools = vec![json!({"function":{"name":"batch","parameters":{"type":"object"}}})];
+        let mut parser = TaggedOutput::<TaggedJson>::new(OutputConfig {
+            structured: false,
+            start: OutputStart::Content,
+            tools,
+        })
+        .with_tool_delimiters("<ctrl3>", "<ctrl4>");
+        let mut items = vec![r#"quote \"<ctrl4>\" and slash \\<ctrl4>"#.to_owned()];
+        items.extend(std::iter::repeat_n("<ctrl4>".to_owned(), 2_000));
+        let args = json!({ "items": items });
+        let stream = format!(r#"<ctrl3>{{"name":"batch","arguments":{args}}}<ctrl4>"#);
+        let mut events = Vec::new();
+        for chunk in stream.as_bytes().chunks(13) {
+            events.extend(
+                parser
+                    .push(Input::Text(std::str::from_utf8(chunk).unwrap()))
+                    .unwrap(),
+            );
+        }
+        events.extend(parser.finish(Termination::Eos).unwrap());
+        let mut parsed_args = String::new();
+        let mut name = String::new();
+        for event in events {
+            match event {
+                Event::ToolBegin { name: n, .. } => name = n,
+                Event::ToolArguments { text, .. } => parsed_args.push_str(&text),
+                _ => {}
+            }
+        }
+        assert_eq!(name, "batch");
+        assert_eq!(serde_json::from_str::<Value>(&parsed_args).unwrap(), args);
     }
 }

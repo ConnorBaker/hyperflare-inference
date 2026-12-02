@@ -876,6 +876,13 @@ impl StateView {
     }
 }
 
+fn valid_delimiters(open: &str, close: &str, fixed: Option<(&str, &str)>) -> bool {
+    match fixed {
+        Some((expected_open, expected_close)) => open == expected_open && close == expected_close,
+        None => !open.is_empty() && !close.is_empty() && open != close,
+    }
+}
+
 impl FrontendContract {
     fn validate(&self) -> Result<()> {
         if self.assistant_marker.is_empty() || self.message_end_markers.iter().any(String::is_empty)
@@ -883,12 +890,8 @@ impl FrontendContract {
             return Err("assistant envelope requires nonempty delimiters".into());
         }
         if let Some(tool) = &self.tools {
-            let delimiters_valid = if tool.kind == ToolParserKind::TaggedJson {
-                !tool.open.is_empty() && !tool.close.is_empty() && tool.open != tool.close
-            } else {
-                tool.open.is_empty() && tool.close.is_empty()
-            };
-            if !delimiters_valid
+            let fixed = (tool.kind != ToolParserKind::TaggedJson).then_some(("", ""));
+            if !valid_delimiters(&tool.open, &tool.close, fixed)
                 || tool.wrapping_newlines > 1
                 || (tool.kind != ToolParserKind::QwenCoder && tool.wrapping_newlines != 0)
                 || (tool.kind != ToolParserKind::Dsml && !tool.tag_separator.is_empty())
@@ -907,31 +910,23 @@ impl FrontendContract {
         {
             return Err("TML JSON framing requires content-header reasoning syntax".into());
         }
+        if self.tools.as_ref().is_some_and(|t| t.kind == ToolParserKind::Xtml)
+            != self.reasoning.as_ref().is_some_and(|r| r.kind == ReasoningParserKind::XtmlThink)
+        {
+            return Err("XTML framing requires XTML think reasoning syntax".into());
+        }
         if let Some(reasoning) = &self.reasoning {
-            let delimiters_valid = match reasoning.kind {
-                ReasoningParserKind::ThinkTags => {
-                    !reasoning.open.is_empty()
-                        && !reasoning.close.is_empty()
-                        && reasoning.open != reasoning.close
-                }
-                ReasoningParserKind::XtmlThink => {
-                    reasoning.open == "<|open|>think<|sep|>"
-                        && reasoning.close == "<|close|>think<|sep|>"
-                }
-                ReasoningParserKind::MmThink => {
-                    reasoning.open == "<mm:think>" && reasoning.close == "</mm:think>"
-                }
-                ReasoningParserKind::ChannelThought => {
-                    reasoning.open == "<|channel>thought" && reasoning.close == "<channel|>"
-                }
-                ReasoningParserKind::RecipientHeaders => {
-                    reasoning.open == "<|start|>assistant to=self<|message|>"
-                        && reasoning.close == "<|eom|>"
-                }
-                ReasoningParserKind::ContentHeaders => {
-                    reasoning.open == "<|content_thinking|>"
-                        && reasoning.close == "<|end_message|>"
-                }
+            let dsml = self.tools.as_ref().is_some_and(|t| t.kind == ToolParserKind::Dsml);
+            if dsml && reasoning.kind != ReasoningParserKind::ThinkTags {
+                return Err("DSML tool syntax supports only think-tag reasoning".into());
+            }
+            let fixed = match reasoning.kind {
+                ReasoningParserKind::ThinkTags => dsml.then_some(("<think>", "</think>")),
+                ReasoningParserKind::XtmlThink => Some(("<|open|>think<|sep|>", "<|close|>think<|sep|>")),
+                ReasoningParserKind::MmThink => Some(("<mm:think>", "</mm:think>")),
+                ReasoningParserKind::ChannelThought => Some(("<|channel>thought", "<channel|>")),
+                ReasoningParserKind::RecipientHeaders => Some(("<|start|>assistant to=self<|message|>", "<|eom|>")),
+                ReasoningParserKind::ContentHeaders => Some(("<|content_thinking|>", "<|end_message|>")),
             };
             let tool_open = self.tools.as_ref().and_then(|tool| match tool.kind {
                 ToolParserKind::QwenCoder | ToolParserKind::GlmArgumentTags => Some("<tool_call>"),
@@ -939,16 +934,13 @@ impl FrontendContract {
                 ToolParserKind::TaggedJson => Some(tool.open.as_str()),
                 _ => None,
             });
-            if !delimiters_valid
-                || (reasoning.kind == ReasoningParserKind::XtmlThink
-                    && (reasoning.wrapping_newlines != 0
-                        || !reasoning.terminal_markers.is_empty()
-                        || self
-                            .tools
-                            .as_ref()
-                            .is_none_or(|tool| tool.kind != ToolParserKind::Xtml)))
-                || (matches!(reasoning.kind, ReasoningParserKind::RecipientHeaders | ReasoningParserKind::ContentHeaders)
-                    && (reasoning.wrapping_newlines != 0 || !reasoning.terminal_markers.is_empty()))
+            if !valid_delimiters(&reasoning.open, &reasoning.close, fixed)
+                || (matches!(
+                    reasoning.kind,
+                    ReasoningParserKind::XtmlThink
+                        | ReasoningParserKind::RecipientHeaders
+                        | ReasoningParserKind::ContentHeaders
+                ) && (reasoning.wrapping_newlines != 0 || !reasoning.terminal_markers.is_empty()))
                 || reasoning.wrapping_newlines > 1
                 || reasoning
                     .terminal_markers
@@ -1288,5 +1280,87 @@ mod tests {
             close: "<ctrl4>".into(),
         });
         assert!(bad_fixed.validate().is_err());
+
+        // Tool-free outputs accept custom ThinkTags delimiters.
+        let mut tool_free = syntax.clone();
+        tool_free.tools = None;
+        tool_free.reasoning.as_mut().unwrap().terminal_markers.clear();
+        tool_free.validate().unwrap();
+
+        // DSML accepts fixed <think>/</think> or no reasoning, and rejects custom ThinkTags or other kinds.
+        let dsml_tool = ToolParser {
+            kind: ToolParserKind::Dsml,
+            wrapping_newlines: 0,
+            tag_separator: String::new(),
+            open: String::new(),
+            close: String::new(),
+        };
+        let mut dsml_default = syntax.clone();
+        dsml_default.tools = Some(dsml_tool.clone());
+        dsml_default.reasoning = Some(ReasoningParser {
+            kind: ReasoningParserKind::ThinkTags,
+            open: "<think>".into(),
+            close: "</think>".into(),
+            wrapping_newlines: 0,
+            terminal_markers: vec![],
+        });
+        dsml_default.validate().unwrap();
+
+        let mut dsml_none = dsml_default.clone();
+        dsml_none.reasoning = None;
+        dsml_none.validate().unwrap();
+
+        let mut dsml_custom = dsml_default.clone();
+        dsml_custom.reasoning.as_mut().unwrap().open = "<ctrl1>".into();
+        dsml_custom.reasoning.as_mut().unwrap().close = "<ctrl2>".into();
+        assert!(dsml_custom.validate().is_err());
+
+        let mut dsml_mm = dsml_default.clone();
+        dsml_mm.reasoning = Some(ReasoningParser {
+            kind: ReasoningParserKind::MmThink,
+            open: "<mm:think>".into(),
+            close: "</mm:think>".into(),
+            wrapping_newlines: 0,
+            terminal_markers: vec![],
+        });
+        assert!(dsml_mm.validate().is_err());
+
+        // XTML and XTML_THINK require each other bidirectionally.
+        let xtml_tool = ToolParser {
+            kind: ToolParserKind::Xtml,
+            wrapping_newlines: 0,
+            tag_separator: String::new(),
+            open: String::new(),
+            close: String::new(),
+        };
+        let xtml_reason = ReasoningParser {
+            kind: ReasoningParserKind::XtmlThink,
+            open: "<|open|>think<|sep|>".into(),
+            close: "<|close|>think<|sep|>".into(),
+            wrapping_newlines: 0,
+            terminal_markers: vec![],
+        };
+        let mut xtml_valid = syntax.clone();
+        xtml_valid.tools = Some(xtml_tool.clone());
+        xtml_valid.reasoning = Some(xtml_reason.clone());
+        xtml_valid.validate().unwrap();
+
+        let mut xtml_with_think = xtml_valid.clone();
+        xtml_with_think.reasoning = Some(ReasoningParser {
+            kind: ReasoningParserKind::ThinkTags,
+            open: "<ctrl1>".into(),
+            close: "<ctrl2>".into(),
+            wrapping_newlines: 0,
+            terminal_markers: vec![],
+        });
+        assert!(xtml_with_think.validate().is_err());
+
+        let mut xtml_without_reason = xtml_valid.clone();
+        xtml_without_reason.reasoning = None;
+        assert!(xtml_without_reason.validate().is_err());
+
+        let mut xtml_reason_without_tool = xtml_valid.clone();
+        xtml_reason_without_tool.tools = None;
+        assert!(xtml_reason_without_tool.validate().is_err());
     }
 }

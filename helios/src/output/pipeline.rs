@@ -171,8 +171,9 @@ impl OutputPipeline {
     }
 
     /// The delimiter strings that the prepared syntax names: its reasoning delimiters and terminal
-    /// markers, and the delimiters of the tool-call parser the contract selects. The contract
-    /// holds only the parser kind; every kind lists its own markers here, so a new kind must too.
+    /// markers, and the delimiters of the tool-call parser the contract selects. Fixed-syntax tool
+    /// kinds list their own markers here, while `TaggedJson` reads `open` and `close` from the
+    /// contract; every new kind must be handled here.
     pub fn declared_markers(syntax: &FrontendContract) -> Vec<&str> {
         use super::tagged::ToolDialect;
         fn dialect<D: ToolDialect>() -> Vec<&'static str> {
@@ -264,19 +265,14 @@ impl OutputPipeline {
                 TaggedOutput::<super::gemma_call::GemmaCall>::grammar_envelope(&config.content)
             }
             Some((ToolParserKind::TaggedJson, _, _)) => {
-                let tool = config.syntax.tools.as_ref().unwrap();
-                Some(crate::grammar::OutputEnvelope {
-                    recipient: None,
-                    reasoning_end: (config.content.start == super::tagged::OutputStart::Reasoning)
-                        .then_some("</think>".into()),
-                    tool: (!config.content.tools.is_empty())
-                        .then_some((tool.open.clone().into(), tool.close.clone().into())),
-                    function: None,
-                    tool_ends_reasoning: false,
-                    response: None,
-                    message_close: None,
-                    tool_body_start: config.content.start == super::tagged::OutputStart::ToolBody,
-                })
+                TaggedOutput::<super::tagged_json::TaggedJson>::grammar_envelope(&config.content)
+                    .map(|mut envelope| {
+                        if let Some(tool) = config.syntax.tools.as_ref() {
+                            envelope.tool = (!config.content.tools.is_empty())
+                                .then_some((tool.open.clone().into(), tool.close.clone().into()));
+                        }
+                        envelope
+                    })
             }
             None => Some(crate::grammar::OutputEnvelope {
                 recipient: None,
@@ -290,7 +286,16 @@ impl OutputPipeline {
                 tool_body_start: false,
             }),
         }?;
-        if config.content.start == super::tagged::OutputStart::Reasoning {
+        let tagged_reasoning = !matches!(
+            config.syntax.tools.as_ref().map(|t| t.kind),
+            Some(
+                ToolParserKind::Dsml
+                    | ToolParserKind::Xtml
+                    | ToolParserKind::Atem
+                    | ToolParserKind::TmlJson
+            )
+        );
+        if tagged_reasoning && config.content.start == super::tagged::OutputStart::Reasoning {
             if let Some(reasoning) = config.syntax.reasoning.as_ref() {
                 if !matches!(
                     reasoning.kind,
@@ -1639,5 +1644,66 @@ mod tests {
             assert_eq!(calls[0]["function"]["name"], "search");
             assert_eq!(calls[0]["function"]["arguments"], r#"{"q":"x"}"#);
         }
+
+        // Tool-free custom ThinkTags also uses its contract close delimiter in grammar_envelope.
+        let mut tool_free = syntax.clone();
+        tool_free.tools = None;
+        tool_free.reasoning.as_mut().unwrap().terminal_markers.clear();
+        let envelope = OutputPipeline::grammar_envelope(&OutputConfig {
+            syntax: tool_free,
+            control_tokens: control.to_vec(),
+            content: TaggedConfig {
+                structured: true,
+                start: OutputStart::Reasoning,
+                tools: vec![],
+            },
+        })
+        .unwrap();
+        assert_eq!(envelope.reasoning_end.as_deref(), Some("<ctrl2>"));
+        assert!(envelope.tool.is_none());
+
+        // Dedicated non-TaggedOutput tool parsers preserve their own reasoning_end.
+        let mut dsml = syntax.clone();
+        dsml.tools = Some(ToolParser {
+            kind: ToolParserKind::Dsml,
+            wrapping_newlines: 0,
+            tag_separator: String::new(),
+            open: String::new(),
+            close: String::new(),
+        });
+        let dsml_envelope = OutputPipeline::grammar_envelope(&OutputConfig {
+            syntax: dsml,
+            control_tokens: vec![],
+            content: TaggedConfig {
+                structured: true,
+                start: OutputStart::Reasoning,
+                tools: tools.to_vec(),
+            },
+        })
+        .unwrap();
+        assert_eq!(dsml_envelope.reasoning_end.as_deref(), Some("</think>"));
+
+        let mut xtml = syntax.clone();
+        xtml.tools = Some(ToolParser {
+            kind: ToolParserKind::Xtml,
+            wrapping_newlines: 0,
+            tag_separator: String::new(),
+            open: String::new(),
+            close: String::new(),
+        });
+        let xtml_envelope = OutputPipeline::grammar_envelope(&OutputConfig {
+            syntax: xtml,
+            control_tokens: vec![],
+            content: TaggedConfig {
+                structured: true,
+                start: OutputStart::Reasoning,
+                tools: tools.to_vec(),
+            },
+        })
+        .unwrap();
+        assert_eq!(
+            xtml_envelope.reasoning_end.as_deref(),
+            Some("<|close|>think<|sep|><|open|>response<|sep|>")
+        );
     }
 }
