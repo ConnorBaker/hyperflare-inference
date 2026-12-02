@@ -32,10 +32,9 @@ def filter_probabilities_out(logits, top_k, top_p, row_states, softmax_workspace
 
 
 @torch.compiler.allow_in_graph
-def sample_probabilities(probabilities, seed, offset, return_valid=False, *, row_independent_rng=False):
+def sample_probabilities(probabilities, seed, offset, return_valid=False):
     return sampling.sampling_from_probs(probabilities, seed=seed, offset=offset,
-                                       deterministic=True, check_nan=False, return_valid=return_valid,
-                                       row_independent_rng=row_independent_rng)
+                                       deterministic=True, check_nan=False, return_valid=return_valid)
 
 
 @torch.compiler.allow_in_graph
