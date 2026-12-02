@@ -32,9 +32,19 @@ def filter_probabilities_out(logits, top_k, top_p, row_states, softmax_workspace
 
 
 @torch.compiler.allow_in_graph
-def sample_probabilities(probabilities, seed, offset, return_valid=False):
+def sample_probabilities(probabilities, seed, offset, return_valid=False, *, row_independent_rng=False):
     return sampling.sampling_from_probs(probabilities, seed=seed, offset=offset,
-                                       deterministic=True, check_nan=False, return_valid=return_valid)
+                                       deterministic=True, check_nan=False, return_valid=return_valid,
+                                       row_independent_rng=row_independent_rng)
+
+
+@torch.compiler.allow_in_graph
+def sample_probabilities_out(probabilities, samples, valid, seed, offset, *, row_independent_rng=False):
+    """Sample every row in one launch directly into caller-owned output buffers."""
+    sampling.get_sampling_module()
+    torch.ops.flashinfer.sampling_from_probs_out(
+        probabilities, samples, valid, None, True, seed, 0, offset, 0, row_independent_rng
+    )
 
 
 @torch.compiler.allow_in_graph
