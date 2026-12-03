@@ -974,11 +974,22 @@ pub fn host_pool_budget(future: u64) -> Result<u64> {
     host_pool_budget_with_reserve(future, true)
 }
 
+/// Like [`host_pool_budget`], returning `(budget_bytes, total_host_ram_bytes)`.
+pub fn host_pool_budget_and_total(future: u64) -> Result<(u64, u64)> {
+    let (available, total) = host_memory_bytes()?;
+    Ok((host_pool_budget_from(available, total, future, true), total))
+}
+
 /// Like [`host_pool_budget`], allowing callers with an explicit unified-memory limit
 /// to omit the implicit service and system reserves.
 pub fn host_pool_budget_with_reserve(future: u64, apply_reserve: bool) -> Result<u64> {
+    let (available, total) = host_memory_bytes()?;
+    Ok(host_pool_budget_from(available, total, future, apply_reserve))
+}
+
+fn host_memory_bytes() -> Result<(u64, u64)> {
     #[cfg(unix)]
-    let (available, total) = {
+    {
         let info = std::fs::read_to_string("/proc/meminfo").map_err(|e| e.to_string())?;
         let total = info
             .lines()
@@ -991,19 +1002,18 @@ pub fn host_pool_budget_with_reserve(future: u64, apply_reserve: bool) -> Result
             .ok_or_else(|| {
                 crate::Error::new("Linux MemTotal is required to budget local intake memory")
             })?;
-        (available_memory(&info, usize::MAX)? as u64, total)
-    };
+        Ok((available_memory(&info, usize::MAX)? as u64, total))
+    }
     #[cfg(windows)]
-    let (available, total) = unsafe {
+    unsafe {
         use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
         let mut memory: MEMORYSTATUSEX = std::mem::zeroed();
         memory.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
         if GlobalMemoryStatusEx(&mut memory) == 0 {
             return Err(std::io::Error::last_os_error().to_string().into());
         }
-        (memory.ullAvailPhys, memory.ullTotalPhys)
-    };
-    Ok(host_pool_budget_from(available, total, future, apply_reserve))
+        Ok((memory.ullAvailPhys, memory.ullTotalPhys))
+    }
 }
 
 /// Resources retained from pre-sizing registration through the worker's store attachment.

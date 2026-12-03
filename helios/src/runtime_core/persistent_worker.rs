@@ -1607,6 +1607,7 @@ extern "C" __global__ void cluster_2cta(int* out) {
         let build_core = || Core {
             resources: HashMap::new(),
             architecture: [major, minor],
+            external_extents: vec![],
             allocations: vec![
                 Allocation {
                     name: "worker_ctrl".into(),
@@ -2082,6 +2083,7 @@ extern "C" __global__ void step_emit_completion(
         let core = Core {
             resources: HashMap::new(),
             architecture: [major, minor],
+            external_extents: vec![],
             allocations: vec![
                 Allocation {
                     name: "worker_ctrl".into(),
@@ -2371,6 +2373,7 @@ extern "C" __global__ void worker_ignore_stop(
         let core = Core {
             resources: HashMap::new(),
             architecture: [major, minor],
+            external_extents: vec![],
             allocations: vec![Allocation {
                 name: "worker_ctrl".into(),
                 nbytes: 2 << 20,
@@ -2829,6 +2832,7 @@ extern "C" __global__ void coop_all_sms(int* state, int step) {
                 }],
                 ..Default::default()
             }),
+            external_extents: vec![],
         };
 
         let phase = crate::startup::StartupProgress::silent().phase("Load 3-way test", None);

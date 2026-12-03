@@ -624,8 +624,10 @@ mod tests {
                 }],
                 tuning_graphs: vec![],
                 persistent_workers: vec![],
+                async_transfers: vec![],
             }),
             context: Default::default(),
+            external_extents: vec![],
             events: vec!["engram_1_ready".into()],
         };
         (catalog, core)

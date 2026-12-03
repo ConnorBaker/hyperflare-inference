@@ -688,6 +688,30 @@ green context), virtual-address reservations, and the primary context.
 
 Before CUDA initialization or serving worker threads, Flare restricts
 `CUDA_VISIBLE_DEVICES` to `--gpus`, resolving indices within an inherited mask.
+
+When a core declares `Capacity::DEVICE_POOL` allocations and
+`Execution.async_transfers` channels, `allocate_caches` first reserves
+`pinned_bytes.div_ceil(512) + 256 MiB` of VRAM per rank for `cuMemHostRegister_v2`
+GPU MMU page tables and worker streams (covering each channel's planned pinned
+`HOST_POOL` and bounded internal bounce pool, which is disabled when channel
+alignment exceeds 32 MiB), then sizes and maps each `DEVICE_POOL` at its fixed
+reserved CUDA virtual address before computing KV page capacity (leaving space
+for execution state rows and the minimum KV cache requirement, bounded by
+`--pool-vram-memory` / `[memory] pool_vram`). Across tensor-parallel ranks,
+`DEVICE_POOL` physical byte capacity is agreed as the minimum across ranks, and
+`Execution.buffers` views backed by that allocation are rewritten to
+`floor(agreed_bytes / row_bytes)` leading rows (truncating any partial trailing
+row). `NativeResources::prepare_async_transfers` authenticates and opens the
+4 KiB-aligned `RankBody.external_extents` payload segments directly (`O_DIRECT`
+on Linux), allocates each channel's runtime-sized pinned `HOST_POOL` (clamped to
+the planned per-rank host ceiling from `allocate_caches`, with an internal
+pinned bounce pool when enabled), writes immutable startup geometry into the
+mapped-host `ControlHeader`, and starts the channel workers before executing
+`Execution.tuning_graphs`. Shutdown stops and drains all async transfer
+channels after compute streams drain and before unmapping device or mapped-host
+storage; unconfirmed drain transitions the channel to `FailedDrain` and retains
+pinned memory and CUDA handles until process exit. Cores without
+`Execution.async_transfers` channels bypass this path completely.
 When omitted, the list contains the first N visible GPUs for the core's N
 local ranks, or one GPU per host for a multi-host core. Core loading finishes
 its progress threads before setting visibility. Hub revision detection queries
