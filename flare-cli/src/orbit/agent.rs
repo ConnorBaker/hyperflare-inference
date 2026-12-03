@@ -2223,8 +2223,12 @@ fn run(agent: &Arc<Agent>, request: &Value) -> Result<Arc<Group>, Failure> {
                 grant.rendezvous.clone()
             });
     }
-    if grant.roce_ring && grant.roce_chain {
-        return Err("grant selects both a ring and a chain".into());
+    if usize::from(grant.roce_ring)
+        + usize::from(grant.roce_chain)
+        + usize::from(grant.roce_hairpin)
+        > 1
+    {
+        return Err("grant selects more than one of ring, chain, or hairpin".into());
     }
     let strip_tp = grant.core.tensor_parallel.is_some();
     let mut skip_next = false;
@@ -2233,7 +2237,7 @@ fn run(agent: &Arc<Agent>, request: &Value) -> Result<Arc<Group>, Failure> {
             skip_next = false;
             continue;
         }
-        if arg == "--roce-ring" || arg == "--roce-chain" {
+        if arg == "--roce-ring" || arg == "--roce-chain" || arg == "--roce-hairpin" {
             continue;
         }
         if strip_tp {
@@ -2258,6 +2262,9 @@ fn run(agent: &Arc<Agent>, request: &Value) -> Result<Arc<Group>, Failure> {
     }
     if grant.roce_chain {
         command.arg("--roce-chain");
+    }
+    if grant.roce_hairpin {
+        command.arg("--roce-hairpin");
     }
     // The controller accepted the publisher at its own terminal; the rank still verifies the
     // core and matches the exact key and namespace before loading.
@@ -3061,6 +3068,7 @@ pub mod tests {
                 roce_ring: false,
                 transfer_fabric: None,
                 roce_chain: false,
+                roce_hairpin: false,
                 single_host: false,
                 issued: now(),
                 expires: now() + 60,
@@ -3647,6 +3655,7 @@ pub mod tests {
                 roce_ring: false,
                 transfer_fabric: None,
                 roce_chain: false,
+                roce_hairpin: false,
                 single_host: false,
                 issued: now(),
                 expires: now() + 60,
@@ -4099,6 +4108,7 @@ pub mod tests {
                 roce_ring: false,
                 transfer_fabric: None,
                 roce_chain: false,
+                roce_hairpin: false,
                 single_host: false,
                 issued: now(),
                 expires: now() + 60,
@@ -4201,7 +4211,8 @@ pub mod tests {
                 rank_zero: vec![],
                 roce_ring: ring,
                 roce_chain: false,
-                transfer_fabric: Some(fabric::plan(&nodes, &records, ring, false, false).unwrap()),
+                roce_hairpin: false,
+                transfer_fabric: Some(fabric::plan(&nodes, &records, ring, false, false, false).unwrap()),
                 single_host: false,
                 issued: now(),
                 expires: now() + 60,
@@ -4316,7 +4327,7 @@ pub mod tests {
 
             // A dead next hop never falls back to the management address. Cache hits need no hop.
             grant.transfer_fabric =
-                Some(fabric::plan(&nodes, &records, ring, false, false).unwrap());
+                Some(fabric::plan(&nodes, &records, ring, false, false, false).unwrap());
             let closed = TcpListener::bind("127.0.0.1:0").unwrap();
             let port = closed.local_addr().unwrap().port();
             drop(closed);
@@ -4403,6 +4414,7 @@ pub mod tests {
                 roce_ring: false,
                 transfer_fabric: None,
                 roce_chain: false,
+                roce_hairpin: false,
                 single_host: false,
                 issued: now(),
                 expires: now() + 60,
@@ -4615,6 +4627,7 @@ pub mod tests {
                 roce_ring: false,
                 transfer_fabric: None,
                 roce_chain: false,
+                roce_hairpin: false,
                 single_host: false,
                 issued: now().saturating_sub(120),
                 expires: now().saturating_sub(1),
@@ -4715,6 +4728,7 @@ pub mod tests {
                 rank_zero: vec![],
                 roce_ring: false,
                 roce_chain: true,
+                roce_hairpin: false,
                 transfer_fabric: None,
                 single_host: false,
                 issued: now(),
@@ -5184,6 +5198,7 @@ pub mod tests {
                     transfer_fabric: None,
                     single_host: true,
                     roce_chain: false,
+                roce_hairpin: false,
                     issued: now(),
                     expires: now() + 60,
                 },
@@ -5345,6 +5360,7 @@ pub mod tests {
                 transfer_fabric: None,
                 single_host: false,
                 roce_chain: false,
+                roce_hairpin: false,
                 issued: now(),
                 expires: now() + 60,
             },
