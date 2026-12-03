@@ -69,7 +69,6 @@ unsafe extern "C" {
         routes: *const i32,
         n_rail: c_int,
     ) -> c_int;
-    fn roce_set_relay(c: *mut Context, plan: *const i32, n: c_int) -> c_int;
     fn roce_start(c: *mut Context) -> c_int;
     fn roce_failed(c: *mut Context) -> c_int;
     fn roce_error(c: *mut Context) -> *const c_char;
@@ -97,38 +96,6 @@ fn peer_blobs(records: &[Vec<u8>], world: usize) -> Result<Vec<u8>> {
         .iter()
         .flat_map(|record| record[4..].iter().copied())
         .collect())
-}
-
-fn validate_relay_plan(shape: Shape, world: usize, rank: usize, plan: &[i32]) -> Result<()> {
-    if shape != Shape::Mesh {
-        return Err(failure("RoCE all-gather relay requires a mesh topology"));
-    }
-    if plan.len() != 2 * world {
-        return Err(failure(format!(
-            "RoCE all-gather relay plan has {} entries for {} ranks",
-            plan.len(),
-            world
-        )));
-    }
-    for p in 0..world {
-        let via = plan[p];
-        let to = plan[world + p];
-        let bad_self = p == rank && (via != -1 || to != -1);
-        let bad_via = via != -1
-            && (via < 0
-                || via as usize >= world
-                || via as usize == rank
-                || via as usize == p
-                || plan[via as usize] != -1);
-        let bad_to =
-            to != -1 && (to < 0 || to as usize >= world || to as usize == rank || to as usize == p);
-        if bad_self || bad_via || bad_to {
-            return Err(failure(format!(
-                "invalid RoCE all-gather relay plan entry for rank {p}: via={via}, to={to}"
-            )));
-        }
-    }
-    Ok(())
 }
 
 /// One rank's connected transport. Dropping it stops the proxy and releases the HCAs; the region
@@ -217,9 +184,6 @@ impl RoceTransport {
                 topology.gid_indices.len(),
                 topology.hcas.len()
             )));
-        }
-        if let Some(plan) = &topology.relay_plan {
-            validate_relay_plan(topology.shape, spec.world, spec.rank, plan)?;
         }
         let names = topology
             .hcas
@@ -341,16 +305,6 @@ impl RoceTransport {
                 self.proxy_error()
             )));
         }
-        if let Some(plan) = &self.topology.relay_plan {
-            let status =
-                unsafe { roce_set_relay(self.context, plan.as_ptr(), plan.len() as c_int) };
-            if status != 0 {
-                return Err(failure(format!(
-                    "RoCE all-gather relay setup failed: {}",
-                    self.proxy_error()
-                )));
-            }
-        }
         if unsafe { roce_start(self.context) } != 0 {
             return Err(failure(format!(
                 "RoCE proxy thread failed to start: {}",
@@ -447,7 +401,6 @@ mod tests {
             rails: 2,
             routes: vec![vec![], vec![(0, 0), (1, 1)], vec![], vec![(0, 0), (1, 1)]],
             direct: vec![false; 4],
-            relay_plan: None,
             shape: Shape::Ring,
             links: super::super::roce_fabric::Links::All,
         };
@@ -515,7 +468,7 @@ mod tests {
     #[test]
     fn rejects_incompatible_core_and_routes_before_modifying_region() {
         let (region, spec, topology) = specification();
-        for case in 0..14 {
+        for case in 0..11 {
             let mut spec = spec.clone();
             let mut topology = topology.clone();
             match case {
@@ -533,31 +486,6 @@ mod tests {
                 9 => topology.routes[3][1].0 = 2,
                 10 => {
                     topology.gid_indices.pop();
-                }
-                11 => {
-                    // Relay plans are valid only on mesh topologies.
-                    topology.relay_plan = Some(vec![-1, -1, 1, -1, -1, 3, -1, -1]);
-                }
-                12 => {
-                    topology.shape = Shape::Mesh;
-                    topology.routes = vec![
-                        vec![],
-                        vec![(0, 0), (1, 1)],
-                        vec![(0, 0), (1, 1)],
-                        vec![(0, 0), (1, 1)],
-                    ];
-                    topology.relay_plan = Some(vec![-1; 6]);
-                }
-                13 => {
-                    topology.shape = Shape::Mesh;
-                    topology.routes = vec![
-                        vec![],
-                        vec![(0, 0), (1, 1)],
-                        vec![(0, 0), (1, 1)],
-                        vec![(0, 0), (1, 1)],
-                    ];
-                    // Rank 0 cannot relay through itself (via == rank).
-                    topology.relay_plan = Some(vec![-1, 0, -1, -1, -1, -1, -1, -1]);
                 }
                 _ => unreachable!(),
             }
@@ -672,77 +600,5 @@ mod tests {
                 "{text}"
             );
         }
-    }
-
-    #[test]
-    fn relay_plan_validation_matches_c_proxy_invariants() {
-        // Valid 4-rank partner-cable plan for rank 0 (partners (0,3) and (1,2)).
-        let valid = vec![-1, -1, 1, -1, -1, 3, -1, -1];
-        validate_relay_plan(Shape::Mesh, 4, 0, &valid).unwrap();
-        assert!(validate_relay_plan(Shape::Ring, 4, 0, &valid).is_err());
-        assert!(validate_relay_plan(Shape::Chain, 4, 0, &valid).is_err());
-        assert!(validate_relay_plan(Shape::Mesh, 4, 0, &valid[..7]).is_err());
-        // Chained relay (via points to a peer that itself relays) is rejected.
-        let chained = vec![-1, 2, 3, -1, -1, -1, -1, -1];
-        assert!(validate_relay_plan(Shape::Mesh, 4, 0, &chained).is_err());
-        // Self entry must be (-1, -1).
-        let self_via = vec![1, -1, -1, -1, -1, -1, -1, -1];
-        assert!(validate_relay_plan(Shape::Mesh, 4, 0, &self_via).is_err());
-        // Forward-to-self is rejected.
-        let to_self = vec![-1, -1, -1, -1, -1, 0, -1, -1];
-        assert!(validate_relay_plan(Shape::Mesh, 4, 0, &to_self).is_err());
-
-        // When a live active RDMA device is present, also verify the linked C `roce_set_relay`
-        // rejects an unconnected context cleanly through FFI.
-        let Ok(entries) = std::fs::read_dir("/sys/class/infiniband") else {
-            return;
-        };
-        let mut active: Vec<String> = entries
-            .flatten()
-            .filter_map(|entry| {
-                let name = entry.file_name().into_string().ok()?;
-                let state = std::fs::read_to_string(entry.path().join("ports/1/state")).ok()?;
-                state.contains("ACTIVE").then_some(name)
-            })
-            .collect();
-        active.sort();
-        let Some(hca) = active.first() else {
-            return;
-        };
-        let (mut region, spec, _) = specification();
-        let hca_name = CString::new(hca.as_str()).unwrap();
-        let pointers = [hca_name.as_ptr()];
-        let gids = [0 as c_int];
-        let mut message = [0 as c_char; 512];
-        if unsafe { roce_ensure_libibverbs(message.as_mut_ptr(), message.len() as u64) } != 0 {
-            return;
-        }
-        // SAFETY: `region` is live for the duration of `ctx` and `roce_destroy` runs before return.
-        let ctx = unsafe {
-            roce_create_with_gids(
-                spec.world as c_int,
-                spec.rank as c_int,
-                pointers.as_ptr(),
-                1,
-                gids.as_ptr(),
-                0,
-                1,
-                region.as_mut_ptr().cast(),
-                spec.region_bytes,
-                spec.slot_bytes,
-                spec.pipe_bytes,
-                spec.varlen_bytes,
-                message.as_mut_ptr(),
-                message.len() as u64,
-            )
-        };
-        if ctx.is_null() {
-            return;
-        }
-        let status = unsafe { roce_set_relay(ctx, valid.as_ptr(), valid.len() as c_int) };
-        assert_ne!(status, 0);
-        let err = unsafe { CStr::from_ptr(roce_error(ctx)) }.to_string_lossy();
-        assert!(err.contains("connected mesh transport"), "{err}");
-        unsafe { roce_destroy(ctx) };
     }
 }

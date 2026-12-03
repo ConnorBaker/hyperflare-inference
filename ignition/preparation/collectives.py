@@ -80,21 +80,25 @@ def create_roce_runtime(group, device, *, max_tokens, pipe_tokens, hidden_size, 
     # Each host uses the HCAs and per-device GID indices native serving discovers for it.
     import inspect
 
-    devices = flare_heliopause.roce_devices()
+    roce_devices = getattr(flare_heliopause, "roce_devices", None)
     gid_kwargs: dict[str, object]
-    if "gid_indices" in inspect.signature(roce.AllReduce.__init__).parameters:
-        gid_kwargs = {
-            "hca_names": [name for name, _ in devices],
-            "gid_indices": [gid for _, gid in devices],
-        }
+    if roce_devices is None:
+        gid_kwargs = {"gid_index": flare_heliopause.roce_gid_index()}
     else:
-        distinct = sorted({gid for _, gid in devices})
-        if len(distinct) > 1:
-            raise RuntimeError(
-                f"host RoCE devices use distinct GID indices {distinct} ({devices}); "
-                "update the pinned FlashInfer dependency to a revision supporting per-HCA gid_indices"
-            )
-        gid_kwargs = {"gid_index": distinct[0] if distinct else flare_heliopause.roce_gid_index()}
+        devices = roce_devices()
+        if "gid_indices" in inspect.signature(roce.AllReduce.__init__).parameters:
+            gid_kwargs = {
+                "hca_names": [name for name, _ in devices],
+                "gid_indices": [gid for _, gid in devices],
+            }
+        else:
+            distinct = sorted({gid for _, gid in devices})
+            if len(distinct) > 1:
+                raise RuntimeError(
+                    f"host RoCE devices use distinct GID indices {distinct} ({devices}); "
+                    "update the pinned FlashInfer dependency to a revision supporting per-HCA gid_indices"
+                )
+            gid_kwargs = {"gid_index": distinct[0] if distinct else flare_heliopause.roce_gid_index()}
     runtime = roce.AllReduce(exchange_group=group, device=device, max_size=nbytes, max_gather_bytes=gather_bytes,
                              pipe_bytes=pipe_bytes, region_allocator=region,
                              **gid_kwargs,

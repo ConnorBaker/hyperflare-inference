@@ -163,11 +163,9 @@ rail in ring mailboxes that the runtime allocates at startup (validated across r
 connect), serves the pipelined reduce-scatter, shard-gather, and closed-ring 1-hop bidirectional
 reduce-scatter and shard-gather operations, connects four queue-pair lanes per rail, and exchanges
 start-of-op credits between proxies. Cores recording proxy ABI 9, 10 or 11 have the same captured
-region layout, so the runtime loads cores that record ABI 9, 10, 11 or 14. On mesh topologies whose
-ranks form mutual direct-cable pairs (unless `--roce-switch-only` excludes direct cables), serving
-enables FlashInfer's two-shot all-gather relay (`roce_set_relay`) across cable partners; ring and
-chain topologies do not use that mesh relay. The chain topology is a mode of this layout, and
-startup rejects any other proxy ABI before replay.
+region layout, so the runtime loads cores that record ABI 9, 10, 11 or 14. Serving does not enable
+FlashInfer's all-gather relay. The chain topology is a mode of this layout, and startup rejects any
+other proxy ABI before replay.
 
 ### Prepare across four hosts
 
@@ -418,8 +416,8 @@ failed collective as a completed model step.
 
 | Component | Responsibility |
 | --- | --- |
-| [Fabric discovery and route planning](../helios/src/execution/roce_fabric.rs) | Finds host devices with per-HCA GIDs, builds symmetric routes, and derives mesh partner-cable relay plans. |
-| [Native transport owner](../helios/src/execution/roce.rs) | Validates the core ABI and layout, registers its region, enables the ring or mesh all-gather relay, and retains transport resources. |
+| [Fabric discovery and route planning](../helios/src/execution/roce_fabric.rs) | Finds host devices with per-HCA GIDs and builds symmetric neighbor routes. |
+| [Native transport owner](../helios/src/execution/roce.rs) | Validates the core ABI and layout, registers its region, enables the ring, and retains transport resources. |
 | [RDMA proxy](../helios/native/roce_proxy.c) | Posts direct, 1-hop closed-ring, and relayed writes, progresses mailboxes and acknowledgments, and releases two-shot send buffers. |
 | [Serving distribution](../flare-cli/src/distribution.rs) | Receives and verifies rank cores before handing rendezvous sockets to serving. |
 | [Cluster startup](../flare-cli/src/cluster.rs) | Exchanges endpoints and connection records before native replay. |

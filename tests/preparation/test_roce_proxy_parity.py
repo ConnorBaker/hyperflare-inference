@@ -129,3 +129,15 @@ def test_create_roce_runtime_forwards_per_hca_gids_and_rejects_silent_mixed_fall
         gather_bytes=128,
     )
     assert recorded["legacy_gid_index"] == 3
+
+    # External test stubs exposing only `roce_gid_index` remain compatible.
+    monkeypatch.setitem(sys.modules, "flare_heliopause", SimpleNamespace(roce_gid_index=lambda: 5))
+    collectives.create_roce_runtime(
+        group=None,
+        device="cpu",
+        max_tokens=16,
+        pipe_tokens=16,
+        hidden_size=128,
+        gather_bytes=128,
+    )
+    assert recorded["legacy_gid_index"] == 5

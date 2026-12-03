@@ -180,14 +180,14 @@ fn inspect(
                 mtu,
             });
         }
-        if !ready.is_empty() {
+        if let Some((first_ready, rest_ready)) = ready.split_first() {
             let listed = ready
                 .iter()
                 .map(Interface::describe)
                 .collect::<Vec<_>>()
                 .join(", ");
-            let ready_gids: Vec<u32> = ready.iter().map(|port| port.gid_index).collect();
-            let gid_label = format_gid_indices(&ready_gids);
+            let rest_gids: Vec<u32> = rest_ready.iter().map(|port| port.gid_index).collect();
+            let gid_label = format_gid_indices(first_ready.gid_index, &rest_gids);
             let mut detail = format!(
                 "{} of {} active CX7 devices supply IPv4 endpoints for serving at RoCEv2 GID {gid_label}: {listed}.",
                 ready.len(),
@@ -241,10 +241,15 @@ fn inspect(
 
     let reason = match fabric {
         Err(error) => error.to_string(),
-        Ok(fabric) => format!(
-            "discovery could not verify a local IPv4 address and prefix on a ConnectX-7 device at RoCEv2 GID {}",
-            format_gid_indices(&fabric.gid_indices)
-        ),
+        Ok(fabric) => {
+            let gid_label = match fabric.gid_indices.split_first() {
+                Some((&first, rest)) => format_gid_indices(first, rest),
+                None => format!("index {}", fabric.gid_index()),
+            };
+            format!(
+                "discovery could not verify a local IPv4 address and prefix on a ConnectX-7 device at RoCEv2 GID {gid_label}"
+            )
+        }
     };
     Ok(result(
         CheckStatus::Warn,
@@ -256,18 +261,18 @@ fn inspect(
     ))
 }
 
-fn format_gid_indices(indices: &[u32]) -> String {
-    match indices {
-        [] => "index (none)".into(),
-        [first, rest @ ..] if rest.iter().all(|&g| g == *first) => format!("index {first}"),
-        _ => format!(
+fn format_gid_indices(first: u32, rest: &[u32]) -> String {
+    if rest.iter().all(|&g| g == first) {
+        format!("index {first}")
+    } else {
+        format!(
             "indices [{}]",
-            indices
-                .iter()
-                .map(u32::to_string)
+            std::iter::once(first)
+                .chain(rest.iter().copied())
+                .map(|g| g.to_string())
                 .collect::<Vec<_>>()
                 .join(", ")
-        ),
+        )
     }
 }
 
