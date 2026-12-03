@@ -14,8 +14,8 @@
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::sync::atomic::{AtomicU32, Ordering};
 
-use super::roce_fabric::Topology;
 use super::roce_fabric::Shape;
+use super::roce_fabric::Topology;
 use crate::runtime_core::RoceSpec;
 use crate::{ExecutionError, Failure, Result};
 
@@ -43,12 +43,12 @@ unsafe extern "C" {
         out: *mut u64,
     ) -> c_int;
     fn roce_blob_bytes() -> u64;
-    fn roce_create(
+    fn roce_create_with_gids(
         world: c_int,
         rank: c_int,
         hca_names: *const *const c_char,
         n_hca: c_int,
-        gid_index: c_int,
+        gid_indices: *const c_int,
         traffic_class: c_int,
         n_lane: c_int,
         region: *mut c_void,
@@ -69,6 +69,7 @@ unsafe extern "C" {
         routes: *const i32,
         n_rail: c_int,
     ) -> c_int;
+    fn roce_set_relay(c: *mut Context, plan: *const i32, n: c_int) -> c_int;
     fn roce_start(c: *mut Context) -> c_int;
     fn roce_failed(c: *mut Context) -> c_int;
     fn roce_error(c: *mut Context) -> *const c_char;
@@ -96,6 +97,38 @@ fn peer_blobs(records: &[Vec<u8>], world: usize) -> Result<Vec<u8>> {
         .iter()
         .flat_map(|record| record[4..].iter().copied())
         .collect())
+}
+
+fn validate_relay_plan(shape: Shape, world: usize, rank: usize, plan: &[i32]) -> Result<()> {
+    if shape != Shape::Mesh {
+        return Err(failure("RoCE all-gather relay requires a mesh topology"));
+    }
+    if plan.len() != 2 * world {
+        return Err(failure(format!(
+            "RoCE all-gather relay plan has {} entries for {} ranks",
+            plan.len(),
+            world
+        )));
+    }
+    for p in 0..world {
+        let via = plan[p];
+        let to = plan[world + p];
+        let bad_self = p == rank && (via != -1 || to != -1);
+        let bad_via = via != -1
+            && (via < 0
+                || via as usize >= world
+                || via as usize == rank
+                || via as usize == p
+                || plan[via as usize] != -1);
+        let bad_to =
+            to != -1 && (to < 0 || to as usize >= world || to as usize == rank || to as usize == p);
+        if bad_self || bad_via || bad_to {
+            return Err(failure(format!(
+                "invalid RoCE all-gather relay plan entry for rank {p}: via={via}, to={to}"
+            )));
+        }
+    }
+    Ok(())
 }
 
 /// One rank's connected transport. Dropping it stops the proxy and releases the HCAs; the region
@@ -178,6 +211,16 @@ impl RoceTransport {
                 )));
             }
         }
+        if topology.gid_indices.len() != topology.hcas.len() {
+            return Err(failure(format!(
+                "RoCE topology has {} GID indices for {} HCAs",
+                topology.gid_indices.len(),
+                topology.hcas.len()
+            )));
+        }
+        if let Some(plan) = &topology.relay_plan {
+            validate_relay_plan(topology.shape, spec.world, spec.rank, plan)?;
+        }
         let names = topology
             .hcas
             .iter()
@@ -196,13 +239,14 @@ impl RoceTransport {
         let region = spec.region_address as *mut c_void;
         // Flags and the control record must start at zero: every rank begins again at sequence 1.
         unsafe { std::ptr::write_bytes(region.cast::<u8>(), 0, spec.region_bytes as usize) };
+        let gid_indices: Vec<c_int> = topology.gid_indices.iter().map(|&g| g as c_int).collect();
         let context = unsafe {
-            roce_create(
+            roce_create_with_gids(
                 spec.world as c_int,
                 spec.rank as c_int,
                 pointers.as_ptr(),
                 pointers.len() as c_int,
-                topology.gid_index as c_int,
+                gid_indices.as_ptr(),
                 topology.traffic_class as c_int,
                 PROXY_LANES,
                 region,
@@ -297,6 +341,16 @@ impl RoceTransport {
                 self.proxy_error()
             )));
         }
+        if let Some(plan) = &self.topology.relay_plan {
+            let status =
+                unsafe { roce_set_relay(self.context, plan.as_ptr(), plan.len() as c_int) };
+            if status != 0 {
+                return Err(failure(format!(
+                    "RoCE all-gather relay setup failed: {}",
+                    self.proxy_error()
+                )));
+            }
+        }
         if unsafe { roce_start(self.context) } != 0 {
             return Err(failure(format!(
                 "RoCE proxy thread failed to start: {}",
@@ -388,11 +442,12 @@ mod tests {
         };
         let topology = Topology {
             hcas: vec!["rail0".into(), "rail1".into()],
-            gid_index: 3,
+            gid_indices: vec![3, 3],
             traffic_class: 0,
             rails: 2,
             routes: vec![vec![], vec![(0, 0), (1, 1)], vec![], vec![(0, 0), (1, 1)]],
             direct: vec![false; 4],
+            relay_plan: None,
             shape: Shape::Ring,
             links: super::super::roce_fabric::Links::All,
         };
@@ -433,6 +488,7 @@ mod tests {
     fn peer_records_require_one_native_ring_protocol() {
         // SAFETY: This query has no arguments, device access, or allocation.
         let size = unsafe { roce_blob_bytes() } as usize;
+        assert_eq!(size, 1176);
         let record = |abi: u32, value: u8| {
             let mut bytes = abi.to_le_bytes().to_vec();
             bytes.extend(vec![value; size]);
@@ -442,6 +498,9 @@ mod tests {
         let expected = [vec![0x12; size], vec![0x34; size]].concat();
         assert_eq!(peer_blobs(&records, 2).unwrap(), expected);
         assert!(peer_blobs(&records, 3).is_err());
+        let mut legacy = records.clone();
+        legacy[1].truncate(4 + 1168);
+        assert!(peer_blobs(&legacy, 2).is_err());
         let mut foreign = records.clone();
         foreign[1] = record(9, 0x34);
         assert!(peer_blobs(&foreign, 2).is_err());
@@ -456,7 +515,7 @@ mod tests {
     #[test]
     fn rejects_incompatible_core_and_routes_before_modifying_region() {
         let (region, spec, topology) = specification();
-        for case in 0..10 {
+        for case in 0..14 {
             let mut spec = spec.clone();
             let mut topology = topology.clone();
             match case {
@@ -472,6 +531,34 @@ mod tests {
                 7 => topology.routes[1].clear(),
                 8 => topology.routes[2] = vec![(0, 0), (1, 1)],
                 9 => topology.routes[3][1].0 = 2,
+                10 => {
+                    topology.gid_indices.pop();
+                }
+                11 => {
+                    // Relay plans are valid only on mesh topologies.
+                    topology.relay_plan = Some(vec![-1, -1, 1, -1, -1, 3, -1, -1]);
+                }
+                12 => {
+                    topology.shape = Shape::Mesh;
+                    topology.routes = vec![
+                        vec![],
+                        vec![(0, 0), (1, 1)],
+                        vec![(0, 0), (1, 1)],
+                        vec![(0, 0), (1, 1)],
+                    ];
+                    topology.relay_plan = Some(vec![-1; 6]);
+                }
+                13 => {
+                    topology.shape = Shape::Mesh;
+                    topology.routes = vec![
+                        vec![],
+                        vec![(0, 0), (1, 1)],
+                        vec![(0, 0), (1, 1)],
+                        vec![(0, 0), (1, 1)],
+                    ];
+                    // Rank 0 cannot relay through itself (via == rank).
+                    topology.relay_plan = Some(vec![-1, 0, -1, -1, -1, -1, -1, -1]);
+                }
                 _ => unreachable!(),
             }
             // SAFETY: Every case fails preflight before accessing or registering the region.
@@ -520,5 +607,142 @@ mod tests {
                 "unexpected dlopen error: {text}"
             );
         }
+    }
+
+    #[test]
+    fn roce_create_with_gids_rejects_null_and_out_of_range_gid_indices() {
+        let (mut region, spec, _) = specification();
+        let names = [
+            CString::new("rail0").unwrap(),
+            CString::new("rail1").unwrap(),
+        ];
+        let pointers: Vec<*const c_char> = names.iter().map(|name| name.as_ptr()).collect();
+        let mut message = [0 as c_char; 512];
+
+        // SAFETY: NULL `gid_indices` is rejected in geometry validation before touching `region`
+        // or calling into libibverbs.
+        let ctx = unsafe {
+            roce_create_with_gids(
+                spec.world as c_int,
+                spec.rank as c_int,
+                pointers.as_ptr(),
+                pointers.len() as c_int,
+                std::ptr::null(),
+                0,
+                PROXY_LANES,
+                region.as_mut_ptr().cast(),
+                spec.region_bytes,
+                spec.slot_bytes,
+                spec.pipe_bytes,
+                spec.varlen_bytes,
+                message.as_mut_ptr(),
+                message.len() as u64,
+            )
+        };
+        assert!(ctx.is_null());
+        let text = unsafe { CStr::from_ptr(message.as_ptr()) }.to_string_lossy();
+        assert!(text.contains("invalid roce runtime geometry"), "{text}");
+
+        for bad in [-1 as c_int, 256 as c_int] {
+            let gids = [3 as c_int, bad];
+            message.fill(0);
+            // SAFETY: Out-of-range GID indices fail before allocation or RDMA device access.
+            let ctx = unsafe {
+                roce_create_with_gids(
+                    spec.world as c_int,
+                    spec.rank as c_int,
+                    pointers.as_ptr(),
+                    pointers.len() as c_int,
+                    gids.as_ptr(),
+                    0,
+                    PROXY_LANES,
+                    region.as_mut_ptr().cast(),
+                    spec.region_bytes,
+                    spec.slot_bytes,
+                    spec.pipe_bytes,
+                    spec.varlen_bytes,
+                    message.as_mut_ptr(),
+                    message.len() as u64,
+                )
+            };
+            assert!(ctx.is_null());
+            let text = unsafe { CStr::from_ptr(message.as_ptr()) }.to_string_lossy();
+            assert!(
+                text.contains(&format!("invalid roce gid index {bad} for HCA 1")),
+                "{text}"
+            );
+        }
+    }
+
+    #[test]
+    fn relay_plan_validation_matches_c_proxy_invariants() {
+        // Valid 4-rank partner-cable plan for rank 0 (partners (0,3) and (1,2)).
+        let valid = vec![-1, -1, 1, -1, -1, 3, -1, -1];
+        validate_relay_plan(Shape::Mesh, 4, 0, &valid).unwrap();
+        assert!(validate_relay_plan(Shape::Ring, 4, 0, &valid).is_err());
+        assert!(validate_relay_plan(Shape::Chain, 4, 0, &valid).is_err());
+        assert!(validate_relay_plan(Shape::Mesh, 4, 0, &valid[..7]).is_err());
+        // Chained relay (via points to a peer that itself relays) is rejected.
+        let chained = vec![-1, 2, 3, -1, -1, -1, -1, -1];
+        assert!(validate_relay_plan(Shape::Mesh, 4, 0, &chained).is_err());
+        // Self entry must be (-1, -1).
+        let self_via = vec![1, -1, -1, -1, -1, -1, -1, -1];
+        assert!(validate_relay_plan(Shape::Mesh, 4, 0, &self_via).is_err());
+        // Forward-to-self is rejected.
+        let to_self = vec![-1, -1, -1, -1, -1, 0, -1, -1];
+        assert!(validate_relay_plan(Shape::Mesh, 4, 0, &to_self).is_err());
+
+        // When a live active RDMA device is present, also verify the linked C `roce_set_relay`
+        // rejects an unconnected context cleanly through FFI.
+        let Ok(entries) = std::fs::read_dir("/sys/class/infiniband") else {
+            return;
+        };
+        let mut active: Vec<String> = entries
+            .flatten()
+            .filter_map(|entry| {
+                let name = entry.file_name().into_string().ok()?;
+                let state = std::fs::read_to_string(entry.path().join("ports/1/state")).ok()?;
+                state.contains("ACTIVE").then_some(name)
+            })
+            .collect();
+        active.sort();
+        let Some(hca) = active.first() else {
+            return;
+        };
+        let (mut region, spec, _) = specification();
+        let hca_name = CString::new(hca.as_str()).unwrap();
+        let pointers = [hca_name.as_ptr()];
+        let gids = [0 as c_int];
+        let mut message = [0 as c_char; 512];
+        if unsafe { roce_ensure_libibverbs(message.as_mut_ptr(), message.len() as u64) } != 0 {
+            return;
+        }
+        // SAFETY: `region` is live for the duration of `ctx` and `roce_destroy` runs before return.
+        let ctx = unsafe {
+            roce_create_with_gids(
+                spec.world as c_int,
+                spec.rank as c_int,
+                pointers.as_ptr(),
+                1,
+                gids.as_ptr(),
+                0,
+                1,
+                region.as_mut_ptr().cast(),
+                spec.region_bytes,
+                spec.slot_bytes,
+                spec.pipe_bytes,
+                spec.varlen_bytes,
+                message.as_mut_ptr(),
+                message.len() as u64,
+            )
+        };
+        if ctx.is_null() {
+            return;
+        }
+        let status = unsafe { roce_set_relay(ctx, valid.as_ptr(), valid.len() as c_int) };
+        assert_ne!(status, 0);
+        let err = unsafe { CStr::from_ptr(roce_error(ctx)) }.to_string_lossy();
+        assert!(err.contains("connected mesh transport"), "{err}");
+        unsafe { roce_destroy(ctx) };
     }
 }

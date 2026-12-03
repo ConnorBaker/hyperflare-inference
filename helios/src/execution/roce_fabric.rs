@@ -218,10 +218,11 @@ pub fn ipv4_subnet_mask(prefix: u8) -> u32 {
     u32::MAX.checked_shl(32 - u32::from(prefix)).unwrap_or(0)
 }
 
-/// This host's RoCE devices in name order, and the GID index and traffic class they use.
+/// This host's RoCE devices in name order, and the per-device RoCEv2 GID indices and traffic class
+/// they use.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Fabric {
-    pub gid_index: u32,
+    pub gid_indices: Vec<u32>,
     pub traffic_class: u32,
     pub endpoints: Vec<Endpoint>,
 }
@@ -306,7 +307,7 @@ impl Links {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Topology {
     pub hcas: Vec<String>,
-    pub gid_index: u32,
+    pub gid_indices: Vec<u32>,
     pub traffic_class: u32,
     pub rails: usize,
     pub routes: Vec<Vec<(u32, u32)>>,
@@ -314,6 +315,9 @@ pub struct Topology {
     /// devices that are LLDP neighbors, or, with three or more ranks, a subnet held by fewer ranks
     /// than the world. It does not verify that the cable carries traffic.
     pub direct: Vec<bool>,
+    /// All-gather relay plan (`2 * world` entries: `via` then `forward`) for `roce_set_relay`,
+    /// present on mesh topologies whose ranks form mutual direct-cable pairs.
+    pub relay_plan: Option<Vec<i32>>,
     pub shape: Shape,
     pub links: Links,
 }
@@ -377,10 +381,10 @@ fn has_rocev2_ipv4_gid(device: &Path, index: u32) -> bool {
 }
 
 /// Discover the RoCE devices under `root` (normally /sys/class/infiniband): every device whose
-/// port 1 is active and holds a RoCEv2 GID at the chosen index. The index is 3 when every active
-/// device has a RoCEv2 IPv4 GID there, otherwise the lowest index at which one does. `prefix`
-/// gives a network device's prefix length for an address it holds, and `lldp` the LLDP neighbor
-/// MAC addresses of each listed network device (see `parse_lldp`).
+/// port 1 is active and holds a RoCEv2 IPv4 GID. Each active device selects index 3 when it has a
+/// RoCEv2 IPv4 GID there, otherwise its own lowest index with a RoCEv2 IPv4 GID. `prefix` gives a
+/// network device's prefix length for an address it holds, and `lldp` the LLDP neighbor MAC
+/// addresses of each listed network device (see `parse_lldp`).
 pub fn discover_in(
     root: &Path,
     prefix: impl Fn(&str, Ipv4Addr) -> Option<u8>,
@@ -402,36 +406,37 @@ pub fn discover_in(
         .collect();
     names.sort();
     let roce_v2_ipv4 = |name: &str, index: u32| has_rocev2_ipv4_gid(&root.join(name), index);
-    let gid_index = if !names.is_empty()
-        && names
-            .iter()
-            .all(|name| roce_v2_ipv4(name, PREFERRED_GID_INDEX))
-    {
-        PREFERRED_GID_INDEX
-    } else {
-        (0..GID_TABLE)
-            .find(|&index| names.iter().any(|name| roce_v2_ipv4(name, index)))
-            .ok_or_else(|| failure("no active RDMA device has a RoCEv2 IPv4 GID"))?
+    let pick_gid_index = |name: &str| {
+        if roce_v2_ipv4(name, PREFERRED_GID_INDEX) {
+            Some(PREFERRED_GID_INDEX)
+        } else {
+            (0..GID_TABLE).find(|&index| roce_v2_ipv4(name, index))
+        }
     };
-    let devices: Vec<(&String, Option<String>)> = names
+    let devices: Vec<(&String, u32, Option<String>)> = names
         .iter()
-        .filter(|name| roce_v2_ipv4(name, gid_index))
-        .take(MAX_DEVICES)
-        .map(|name| {
+        .filter_map(|name| {
+            let gid = pick_gid_index(name)?;
             let port = root.join(name).join("ports/1");
-            (
+            Some((
                 name,
-                read(&port.join(format!("gid_attrs/ndevs/{gid_index}"))),
-            )
+                gid,
+                read(&port.join(format!("gid_attrs/ndevs/{gid}"))),
+            ))
         })
+        .take(MAX_DEVICES)
         .collect();
-    let netdevs: Vec<String> = devices.iter().filter_map(|(_, n)| n.clone()).collect();
+    if devices.is_empty() {
+        return Err(failure("no active RDMA device has a RoCEv2 IPv4 GID"));
+    }
+    let gid_indices: Vec<u32> = devices.iter().map(|(_, gid, _)| *gid).collect();
+    let netdevs: Vec<String> = devices.iter().filter_map(|(_, _, n)| n.clone()).collect();
     let mut neighbors = lldp(&netdevs);
     let endpoints: Vec<Endpoint> = devices
         .into_iter()
-        .map(|(name, netdev)| {
+        .map(|(name, gid, netdev)| {
             let port = root.join(name).join("ports/1");
-            let address = read(&port.join(format!("gids/{gid_index}")))
+            let address = read(&port.join(format!("gids/{gid}")))
                 .as_deref()
                 .and_then(mapped_ipv4);
             let ipv4 = address
@@ -464,7 +469,7 @@ pub fn discover_in(
         })
         .collect();
     Ok(Fabric {
-        gid_index,
+        gid_indices,
         traffic_class: 0,
         endpoints,
     })
@@ -968,6 +973,93 @@ fn direct_peers(endpoints: &[Vec<Endpoint>], rank: usize, routes: &[Vec<(u32, u3
         .collect()
 }
 
+/// Per rank, its only peer whose every mesh rail rides a point-to-point direct cable (devices
+/// that are LLDP neighbors, or a subnet held by those two ranks alone), else `None`. With fewer
+/// than three ranks every subnet joins both, so no rank has a cable partner for relay.
+pub fn partners(
+    endpoints: &[Vec<Endpoint>],
+    rails: usize,
+    links: Links,
+) -> Result<Vec<Option<usize>>> {
+    let world = endpoints.len();
+    if world < 3 || links == Links::Shared {
+        return Ok(vec![None; world]);
+    }
+    let planner = Planner::new(endpoints, rails, links)?;
+    let mut out = Vec::with_capacity(world);
+    for rank in 0..world {
+        let mut direct = Vec::new();
+        for peer in 0..world {
+            if peer == rank {
+                continue;
+            }
+            let chosen = planner.peer(rank, peer)?;
+            let cable = !chosen.is_empty()
+                && chosen.iter().all(|&(local, remote)| {
+                    let x = &endpoints[rank][local as usize];
+                    let y = &endpoints[peer][remote as usize];
+                    lldp_adjacent(x, y)
+                        || x.network()
+                            .is_some_and(|network| planner.breadths[&network] == 2)
+                });
+            if cable {
+                direct.push(peer);
+            }
+        }
+        out.push((direct.len() == 1).then(|| direct[0]));
+    }
+    Ok(out)
+}
+
+/// The all-gather relay plan of `rank` for `roce_set_relay`, or `None` unless `world >= 4` is even
+/// and the ranks form mutual direct-cable pairs with no rank left out.
+///
+/// The returned `2 * world` entries hold `via` (the rank forwarding `rank`'s all-gather chunks to
+/// peer `p`, or `-1` when sent directly) followed by `forward` (the rank to which `rank` forwards
+/// source `s`'s chunks, or `-1` when none). Every rank derives the same pairing from the shared
+/// endpoint list.
+pub fn relay_plan(
+    endpoints: &[Vec<Endpoint>],
+    rank: usize,
+    rails: usize,
+    links: Links,
+) -> Result<Option<Vec<i32>>> {
+    let world = endpoints.len();
+    if rank >= world {
+        return Err(failure("invalid RoCE relay plan request"));
+    }
+    if world < 4 || world % 2 != 0 || links == Links::Shared {
+        return Ok(None);
+    }
+    let mates = partners(endpoints, rails, links)?;
+    let mut paired = Vec::with_capacity(world);
+    for (r, mate) in mates.iter().enumerate() {
+        let Some(m) = *mate else {
+            return Ok(None);
+        };
+        if mates.get(m).copied().flatten() != Some(r) {
+            return Ok(None);
+        }
+        paired.push(m);
+    }
+    let side: Vec<u8> = (0..world).map(|r| u8::from(r > paired[r])).collect();
+    let mate = paired[rank];
+    let mut plan = vec![-1i32; 2 * world];
+    for peer in 0..world {
+        if peer == rank || peer == mate {
+            continue;
+        }
+        if side[peer] != side[rank] {
+            // Peer's partner is on our side and receives our chunks directly.
+            plan[peer] = paired[peer] as i32;
+        } else {
+            // Peer is on our side: we receive its chunks and pass them to our partner.
+            plan[world + peer] = mate as i32;
+        }
+    }
+    Ok(Some(plan))
+}
+
 /// The routes of `shape` for `rank`: a mesh routes to every rank; a ring or chain routes only to
 /// the ranks `shape` links, and the native proxy forwards writes to the others. The same plan works
 /// over a switch while keeping unlinked QPs unconnected. Routes are planned over every rank's
@@ -999,6 +1091,19 @@ pub fn plan_shape_routes(
 }
 
 impl Fabric {
+    /// The first selected device's RoCEv2 GID index, or `PREFERRED_GID_INDEX` when empty.
+    pub fn gid_index(&self) -> u32 {
+        self.gid_indices
+            .first()
+            .copied()
+            .unwrap_or(PREFERRED_GID_INDEX)
+    }
+
+    /// The RoCEv2 GID index selected for endpoint `index`.
+    pub fn gid_index_for(&self, index: usize) -> Option<u32> {
+        self.gid_indices.get(index).copied()
+    }
+
     /// The topology this rank opens for `shape` over `links`, from every rank's endpoints in rank
     /// order.
     pub fn topology(
@@ -1011,14 +1116,27 @@ impl Fabric {
         if endpoints.get(rank) != Some(&self.endpoints) || endpoints.iter().any(Vec::is_empty) {
             return Err(failure("every rank needs at least one RoCE device"));
         }
+        if self.gid_indices.len() != self.endpoints.len() {
+            return Err(failure(format!(
+                "RoCE fabric has {} GID indices for {} devices",
+                self.gid_indices.len(),
+                self.endpoints.len()
+            )));
+        }
         let rails = endpoints.iter().map(Vec::len).min().unwrap().min(MAX_RAILS);
         let routes = plan_shape_routes(endpoints, rank, rails, shape, links)?;
+        let relay_plan = if shape == Shape::Mesh {
+            relay_plan(endpoints, rank, rails, links)?
+        } else {
+            None
+        };
         Ok(Topology {
             hcas: self.endpoints.iter().map(|e| e.name.clone()).collect(),
-            gid_index: self.gid_index,
+            gid_indices: self.gid_indices.clone(),
             traffic_class: self.traffic_class,
             rails,
             direct: direct_peers(endpoints, rank, &routes),
+            relay_plan,
             routes,
             shape,
             links,
@@ -1121,7 +1239,8 @@ mod tests {
         )
         .unwrap();
         assert_eq!(*asked.borrow(), ["net-roceP2p1s0f0", "net-rocep1s0f0"]);
-        assert_eq!(fabric.gid_index, 3);
+        assert_eq!(fabric.gid_index(), 3);
+        assert_eq!(fabric.gid_indices, vec![3, 3]);
         assert_eq!(
             fabric.endpoints,
             vec![
@@ -1154,10 +1273,78 @@ mod tests {
             &[(1, "RoCE v2", a), (3, "IB/RoCE v1", a)],
         );
         let fabric = discover_in(&root, |_, _| Some(16), |_| Default::default()).unwrap();
-        assert_eq!((fabric.gid_index, fabric.endpoints.len()), (1, 1));
+        assert_eq!((fabric.gid_index(), fabric.endpoints.len()), (1, 1));
+        assert_eq!(fabric.gid_indices, vec![1]);
         std::fs::remove_dir_all(&root).unwrap();
         std::fs::create_dir_all(&root).unwrap();
         assert!(discover_in(&root, |_, _| Some(16), |_| Default::default()).is_err());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn mixed_per_hca_gid_indices_discover_both_ipv4_rails() {
+        let root = scratch("mixed-gid");
+        let a = Ipv4Addr::new(10, 200, 1, 10);
+        let b = Ipv4Addr::new(10, 200, 2, 10);
+        device(&root, "roceP2p1s0f0", "4: ACTIVE", &[(3, "RoCE v2", b)]);
+        device(&root, "rocep1s0f0", "4: ACTIVE", &[(5, "RoCE v2", a)]);
+        // Link-local IPv6 occupies index 3 on rocep1s0f0, while its IPv4 RoCEv2 GID sits at 5.
+        let port = root.join("rocep1s0f0/ports/1");
+        std::fs::write(
+            port.join("gids/3"),
+            "fe80:0000:0000:0000:0200:00ff:fe00:0001\n",
+        )
+        .unwrap();
+        std::fs::write(port.join("gid_attrs/types/3"), "RoCE v2\n").unwrap();
+        std::fs::write(port.join("gid_attrs/ndevs/3"), "net-rocep1s0f0\n").unwrap();
+
+        let fabric = discover_in(&root, |_, _| Some(24), |_| Default::default()).unwrap();
+        assert_eq!(fabric.endpoints.len(), 2);
+        assert_eq!(fabric.gid_index(), 3);
+        assert_eq!(fabric.gid_indices, vec![3, 5]);
+        assert_eq!(fabric.gid_index_for(0), Some(3));
+        assert_eq!(fabric.gid_index_for(1), Some(5));
+        assert_eq!(fabric.gid_index_for(2), None);
+        assert_eq!(fabric.endpoints[0].name, "roceP2p1s0f0");
+        assert_eq!(fabric.endpoints[0].ipv4, Some((b, 24)));
+        assert_eq!(fabric.endpoints[1].name, "rocep1s0f0");
+        assert_eq!(fabric.endpoints[1].ipv4, Some((a, 24)));
+
+        let peer = vec![
+            endpoint("roceP2p1s0f0", "10.200.2.11/24"),
+            endpoint("rocep1s0f0", "10.200.1.11/24"),
+        ];
+        let topology = fabric
+            .topology(
+                &[fabric.endpoints.clone(), peer],
+                0,
+                Shape::Mesh,
+                Links::All,
+            )
+            .unwrap();
+        assert_eq!(topology.rails, 2);
+        assert_eq!(topology.gid_indices, vec![3, 5]);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn preferred_gid_index_wins_per_hca_over_lower_roce_v2_index() {
+        let root = scratch("prefer-three-per-hca");
+        let a = Ipv4Addr::new(10, 200, 1, 10);
+        let b = Ipv4Addr::new(10, 200, 2, 10);
+        // First HCA has valid RoCE v2 IPv4 GIDs at both 1 and 3: preferred index 3 must win.
+        device(
+            &root,
+            "roceP2p1s0f0",
+            "4: ACTIVE",
+            &[(1, "RoCE v2", a), (3, "RoCE v2", b)],
+        );
+        // Sibling HCA only has its RoCE v2 IPv4 GID at index 5.
+        device(&root, "rocep1s0f0", "4: ACTIVE", &[(5, "RoCE v2", a)]);
+        let fabric = discover_in(&root, |_, _| Some(24), |_| Default::default()).unwrap();
+        assert_eq!(fabric.gid_indices, vec![3, 5]);
+        assert_eq!(fabric.endpoints[0].ipv4, Some((b, 24)));
+        assert_eq!(fabric.endpoints[1].ipv4, Some((a, 24)));
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -1506,7 +1693,7 @@ mod tests {
             assert_eq!(route_devices(&pair, rank, switched), sorted(SWITCH_DEVICES));
         }
         let fabric = Fabric {
-            gid_index: 3,
+            gid_indices: vec![3; pair[0].len()],
             traffic_class: 0,
             endpoints: pair[0].clone(),
         };
@@ -1620,7 +1807,7 @@ mod tests {
     fn a_topology_marks_and_lists_each_peer_route() {
         let endpoints = switch_with_partner_cables();
         let fabric = Fabric {
-            gid_index: 3,
+            gid_indices: vec![3; endpoints[1].len()],
             traffic_class: 0,
             endpoints: endpoints[1].clone(),
         };
@@ -1771,7 +1958,7 @@ mod tests {
     #[test]
     fn a_topology_opens_every_device_and_caps_rails_at_the_smallest_rank() {
         let fabric = Fabric {
-            gid_index: 3,
+            gid_indices: vec![3, 3],
             traffic_class: 0,
             endpoints: vec![endpoint("a", "10.0.0.1/24"), endpoint("b", "10.0.1.1/24")],
         };
@@ -2121,5 +2308,159 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn relay_plan_delivers_every_shard_once_and_forwards_only_over_cables() {
+        let cases: Vec<(&str, Vec<Vec<Endpoint>>, Vec<usize>)> = vec![
+            ("four-ranks", switch_with_partner_cables(), PARTNER.to_vec()),
+            (
+                "four-ranks-lldp",
+                with_lldp(&switch_with_partner_cables(), &PARTNER),
+                PARTNER.to_vec(),
+            ),
+            (
+                "eight-ranks",
+                paired_switch(4),
+                (0..8).map(|r| r ^ 1).collect(),
+            ),
+        ];
+        for (label, endpoints, mates) in cases {
+            let world = endpoints.len();
+            assert_eq!(
+                partners(&endpoints, 2, Links::All).unwrap(),
+                mates.iter().copied().map(Some).collect::<Vec<_>>(),
+                "{label}"
+            );
+            let plans: Vec<Vec<i32>> = (0..world)
+                .map(|rank| {
+                    relay_plan(&endpoints, rank, 2, Links::All)
+                        .unwrap()
+                        .unwrap_or_else(|| panic!("{label}: rank {rank} missing relay plan"))
+                })
+                .collect();
+            let mut writers: std::collections::BTreeMap<(usize, usize), Vec<usize>> =
+                std::collections::BTreeMap::new();
+            for source in 0..world {
+                for peer in 0..world {
+                    if peer != source && plans[source][peer] == -1 {
+                        writers.entry((source, peer)).or_default().push(source);
+                    }
+                }
+            }
+            for forwarder in 0..world {
+                for source in 0..world {
+                    let target = plans[forwarder][world + source];
+                    if target != -1 {
+                        assert_eq!(
+                            writers.get(&(source, forwarder)),
+                            Some(&vec![source]),
+                            "{label}: forwarder {forwarder} must receive source {source} directly"
+                        );
+                        writers
+                            .entry((source, target as usize))
+                            .or_default()
+                            .push(forwarder);
+                        assert_eq!(
+                            target as usize, mates[forwarder],
+                            "{label}: rank {forwarder} must forward only to partner"
+                        );
+                    }
+                }
+            }
+            for source in 0..world {
+                for peer in 0..world {
+                    if peer == source {
+                        continue;
+                    }
+                    let assigned = &writers[&(source, peer)];
+                    assert_eq!(
+                        assigned.len(),
+                        1,
+                        "{label}: ({source}, {peer}) -> {assigned:?}"
+                    );
+                    let writer = assigned[0];
+                    if writer != source {
+                        assert_eq!(writer as i32, plans[source][peer], "{label}");
+                        assert_eq!(writer, mates[peer], "{label}");
+                    }
+                }
+            }
+        }
+        // With two pairs, each rank sends two of its three all-gather shards over its cable.
+        let four = switch_with_partner_cables();
+        for rank in 0..4 {
+            let plan = relay_plan(&four, rank, 2, Links::All).unwrap().unwrap();
+            let direct: Vec<usize> = (0..4).filter(|&p| p != rank && plan[p] == -1).collect();
+            let forwarded: Vec<usize> = plan[4..]
+                .iter()
+                .filter(|&&t| t != -1)
+                .map(|&t| t as usize)
+                .collect();
+            let sends: Vec<usize> = direct.into_iter().chain(forwarded).collect();
+            assert_eq!(sends.len(), 3);
+            assert_eq!(sends.iter().filter(|&&p| p == PARTNER[rank]).count(), 2);
+        }
+    }
+
+    #[test]
+    fn relay_plan_supports_lldp_link_local_cables_and_disables_for_switch_only_or_ring() {
+        let mut endpoints = with_lldp(&switch_with_partner_cables(), &PARTNER);
+        // Replace partner-cable subnets with shared link-local space so only LLDP marks cables.
+        for (rank, devices) in endpoints.iter_mut().enumerate() {
+            for e in devices.iter_mut() {
+                if DIRECT_DEVICES.contains(&e.name.as_str()) {
+                    e.ipv4 = Some((Ipv4Addr::new(169, 254, 1, 11 + rank as u8), 16));
+                }
+            }
+        }
+        let fabric = Fabric {
+            gid_indices: vec![3; endpoints[1].len()],
+            traffic_class: 0,
+            endpoints: endpoints[1].clone(),
+        };
+        let mesh = fabric
+            .topology(&endpoints, 1, Shape::Mesh, Links::All)
+            .unwrap();
+        assert_eq!(mesh.relay_plan, Some(vec![-1, -1, -1, 0, 2, -1, -1, -1]));
+        let switch_only = fabric
+            .topology(&endpoints, 1, Shape::Mesh, Links::Shared)
+            .unwrap();
+        assert_eq!(switch_only.relay_plan, None);
+        let ring = fabric
+            .topology(&endpoints, 1, Shape::Ring, Links::All)
+            .unwrap();
+        assert_eq!(ring.relay_plan, None);
+        let chain = fabric
+            .topology(&endpoints, 1, Shape::Chain, Links::All)
+            .unwrap();
+        assert_eq!(chain.relay_plan, None);
+
+        // A missing partner cable, purely switched fabric, or 2-rank group produces no relay plan.
+        let mut down = switch_with_partner_cables();
+        down[2].retain(|e| SWITCH_DEVICES.contains(&e.name.as_str()));
+        assert_eq!(
+            partners(&down, 2, Links::All).unwrap(),
+            vec![Some(3), None, None, Some(0)]
+        );
+        for rank in 0..4 {
+            assert_eq!(relay_plan(&down, rank, 2, Links::All).unwrap(), None);
+        }
+        let switched: Vec<Vec<Endpoint>> = (0..4)
+            .map(|r| {
+                vec![
+                    spark("roceP2p1s0f0", &format!("10.200.0.{}/24", 11 + r)),
+                    spark("rocep1s0f0", &format!("10.200.1.{}/24", 11 + r)),
+                ]
+            })
+            .collect();
+        assert_eq!(partners(&switched, 2, Links::All).unwrap(), vec![None; 4]);
+        assert_eq!(relay_plan(&switched, 0, 2, Links::All).unwrap(), None);
+        let pair = vec![
+            switch_with_partner_cables()[0].clone(),
+            switch_with_partner_cables()[3].clone(),
+        ];
+        assert_eq!(partners(&pair, 2, Links::All).unwrap(), vec![None, None]);
+        assert_eq!(relay_plan(&pair, 0, 2, Links::All).unwrap(), None);
     }
 }

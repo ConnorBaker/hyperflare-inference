@@ -94,7 +94,7 @@ fn open(
 fn connected(transport: &RoceTransport) -> String {
     let topology = transport.topology();
     format!(
-        "{} rails per {}{}: {}",
+        "{} rails per {}{}{}: {}",
         topology.rails,
         match topology.shape {
             Shape::Mesh => "peer",
@@ -104,6 +104,11 @@ fn connected(transport: &RoceTransport) -> String {
         match topology.links {
             Links::All => "",
             Links::Shared => ", switch only",
+        },
+        if topology.relay_plan.is_some() {
+            ", all-gather relay"
+        } else {
+            ""
         },
         topology.peer_routes().join("; ")
     )
