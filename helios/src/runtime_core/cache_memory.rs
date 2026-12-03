@@ -60,8 +60,14 @@ impl Chunk {
 pub(super) struct Layout {
     alignment: u64,
     fixed_bytes: u64,
+    sentinel_granules: u64,
     chunks: Vec<Chunk>,
     pub aliases: Vec<Range<u32>>,
+}
+
+/// Physical bytes saved by aliasing full granules inside null continuation row zero onto one page.
+pub(super) fn sentinel_saved_bytes(row_bytes: u64, alignment: u64) -> u64 {
+    (row_bytes / alignment).saturating_sub(1) * alignment
 }
 
 pub(super) fn alias_plane(
@@ -120,11 +126,42 @@ pub(super) fn union_aliases(layouts: &[Layout], snapshots: usize) -> Vec<Range<u
 }
 
 impl Layout {
+    /// Fixed continuation-row physical segments: `(mapping_count, chunk_bytes, tail_bytes)`.
+    /// When `sentinel_granules > 1`, null row zero's leading granules alias one `alignment`-sized
+    /// physical chunk across `mapping_count` offsets and `tail_bytes` backs the remainder;
+    /// otherwise one chunk covers `fixed_bytes` with `tail_bytes == 0`.
+    fn fixed_segments(&self) -> (u64, u64, u64) {
+        let count = self.sentinel_granules.max(1);
+        let granule = if count > 1 {
+            self.alignment
+        } else {
+            self.fixed_bytes
+        };
+        (count, granule, self.fixed_bytes - granule * count)
+    }
+
     /// Backing handles and per-device address mappings created by this layout.
     pub(super) fn handle_charge(&self, row_readers: u64, plane_readers: &[u64]) -> Result<u64> {
+        let (count, granule, tail) = self.fixed_segments();
+        let mut fixed_charge = if granule > 0 {
+            1u64.checked_add(
+                count
+                    .checked_mul(row_readers)
+                    .ok_or_else(|| invalid("mapping handle count overflow"))?,
+            )
+            .ok_or_else(|| invalid("mapping handle count overflow"))?
+        } else {
+            0
+        };
+        if tail > 0 {
+            fixed_charge = fixed_charge
+                .checked_add(1)
+                .and_then(|n| n.checked_add(row_readers))
+                .ok_or_else(|| invalid("mapping handle count overflow"))?;
+        }
         self.chunks
             .iter()
-            .try_fold(1 + row_readers, |total, chunk| {
+            .try_fold(fixed_charge, |total, chunk| {
                 total
                     .checked_add(1)
                     .and_then(|n| n.checked_add(plane_readers[chunk.plane]))
@@ -156,6 +193,18 @@ impl Layout {
 
     #[cfg(test)]
     pub(super) fn verify_physical_invariants(&self, geometry: &CacheGeometry, execution: u64) {
+        let (count, granule, tail) = self.fixed_segments();
+        assert_eq!(count * granule + tail, self.fixed_bytes);
+        if execution > 0 && geometry.row.unit_bytes / self.alignment > 1 {
+            assert_eq!(
+                self.sentinel_granules,
+                geometry.row.unit_bytes / self.alignment
+            );
+            assert_eq!(granule, self.alignment);
+        } else {
+            assert_eq!(self.sentinel_granules, 0);
+            assert_eq!(tail, 0);
+        }
         for (plane, p) in geometry.planes.iter().enumerate() {
             let mut pieces: Vec<_> = self.chunks.iter().filter(|c| c.plane == plane).collect();
             pieces.sort_by_key(|c| c.offset);
@@ -358,9 +407,15 @@ impl Layout {
                 return Err(invalid("continuation alias lacks a KV conflict range"));
             }
         }
+        let sentinel_granules = if execution > 0 && row_bytes / row_alignment > 1 {
+            row_bytes / row_alignment
+        } else {
+            0
+        };
         Ok(Self {
             alignment: row_alignment,
             fixed_bytes,
+            sentinel_granules,
             chunks,
             aliases,
         })
@@ -581,6 +636,7 @@ impl Layout {
         Some(Self {
             alignment: self.alignment,
             fixed_bytes: self.fixed_bytes,
+            sentinel_granules: self.sentinel_granules,
             chunks,
             aliases,
         })
@@ -1016,7 +1072,7 @@ mod tests {
         let readers = [vec![16; 24], vec![1; 24]].concat();
         let a = 2 << 20;
         for (pages, snapshots, fixed, expected) in
-            [(2304, 116, 20320, 494576), (3103, 157, 3528, 647544)]
+            [(2304, 116, 20320, 494848), (3103, 157, 3528, 647816)]
         {
             let g = geometry(35_122_432, &units, pages, snapshots + 2);
             let old = Layout::new(&g, 2, &[a; 48], a).unwrap();
@@ -1030,7 +1086,7 @@ mod tests {
             let candidate = old.pack_prefixes(&g, 2).unwrap();
             assert_eq!(
                 fixed + 16 * candidate.handle_charge(1, &readers).unwrap(),
-                518232
+                518504
             );
             assert_eq!(candidate.aliases.len(), snapshots as usize);
             assert_eq!(candidate.fixed_bytes, old.fixed_bytes);
@@ -1360,6 +1416,7 @@ mod tests {
                 } else {
                     vec![alignment / 8, alignment / 4, alignment / 64]
                 };
+                let rows = 8u64;
                 let mut geometry = geometry(
                     if equal_planes {
                         7 * alignment / 2
@@ -1368,10 +1425,10 @@ mod tests {
                     },
                     &units,
                     128,
-                    7,
+                    rows,
                 );
                 for plane in std::iter::once(&mut geometry.row).chain(&mut geometry.planes) {
-                    let units = if plane.name == "rows" { 7 } else { 128 };
+                    let units = if plane.name == "rows" { rows } else { 128 };
                     let bytes = (units * plane.unit_bytes).div_ceil(alignment) * alignment;
                     driver
                         .check(
@@ -1407,19 +1464,20 @@ mod tests {
                 owner
                     .allocate_shared_cache(&core, &geometry, &layout)
                     .unwrap();
-                // Distinct bytes within each row detect repeated or misplaced
-                // backing, not just writes crossing snapshot boundaries.
-                let expected: Vec<Vec<u8>> = (0..7)
+                // Row 0 is the null sentinel row (aliased onto one zero granule when spanning
+                // multiple granules); verify rows 1..rows retain distinct backing and row 0 stays zero.
+                let mut expected: Vec<Vec<u8>> = (0..rows)
                     .map(|row| {
                         (0..geometry.row.unit_bytes as usize)
                             .map(|i| {
                                 ((i ^ (i >> 8) ^ (i >> 16) ^ (i >> 24)) as u8)
-                                    .wrapping_add(row * 31)
+                                    .wrapping_add((row as u8).wrapping_mul(31))
                             })
                             .collect()
                     })
                     .collect();
-                for (row, bytes) in expected.iter().enumerate() {
+                expected[0] = vec![0u8; geometry.row.unit_bytes as usize];
+                for (row, bytes) in expected.iter().enumerate().skip(1) {
                     driver
                         .check(
                             "cuMemcpyHtoD_v2",
@@ -1432,7 +1490,7 @@ mod tests {
                         .unwrap();
                 }
                 // Release snapshots one at a time, overwriting every page outside the remaining exclusions.
-                for released in 0..=4 {
+                for released in 0..=(rows as usize - 3) {
                     for page in 0..geometry.page_capacity {
                         if layout.aliases[released..]
                             .iter()
@@ -1456,7 +1514,7 @@ mod tests {
                     driver
                         .check("cuCtxSynchronize", (driver.context_sync)())
                         .unwrap();
-                    for row in (0..3).chain(3 + released as u64..7) {
+                    for row in (0..3).chain(3 + released as u64..rows) {
                         let mut contents = vec![0; geometry.row.unit_bytes as usize];
                         driver
                             .check(
@@ -1474,7 +1532,245 @@ mod tests {
                         );
                     }
                 }
+                if equal_planes {
+                    // Verify on hardware that row 0's leading granules share one physical page
+                    // while row 0's partial tail [sentinel_bytes, row_bytes) is uniquely backed
+                    // and isolated from both the aliased granule and row 1.
+                    assert_eq!(layout.sentinel_granules, 3);
+                    let sentinel_bytes = layout.sentinel_granules * alignment;
+                    let tail_len = (geometry.row.unit_bytes - sentinel_bytes) as usize;
+                    assert!(tail_len > 0);
+                    let probe = vec![0x5Au8; 4096];
+                    driver
+                        .check(
+                            "cuMemcpyHtoD_v2",
+                            (driver.upload)(
+                                geometry.row.address,
+                                probe.as_ptr().cast(),
+                                probe.len(),
+                            ),
+                        )
+                        .unwrap();
+                    driver
+                        .check("cuCtxSynchronize", (driver.context_sync)())
+                        .unwrap();
+                    for granule in 1..layout.sentinel_granules {
+                        let mut seen = vec![0u8; probe.len()];
+                        driver
+                            .check(
+                                "cuMemcpyDtoH_v2",
+                                (driver.download)(
+                                    seen.as_mut_ptr().cast(),
+                                    geometry.row.address + granule * alignment,
+                                    seen.len(),
+                                ),
+                            )
+                            .unwrap();
+                        assert_eq!(seen, probe, "granule {granule} did not alias granule 0");
+                    }
+                    let mut tail_seen = vec![0xFFu8; tail_len];
+                    driver
+                        .check(
+                            "cuMemcpyDtoH_v2",
+                            (driver.download)(
+                                tail_seen.as_mut_ptr().cast(),
+                                geometry.row.address + sentinel_bytes,
+                                tail_len,
+                            ),
+                        )
+                        .unwrap();
+                    assert!(
+                        tail_seen.iter().all(|&b| b == 0),
+                        "row 0 partial tail was modified by writing aliased granule 0"
+                    );
+                    let tail_probe = vec![0x3Cu8; tail_len.min(4096)];
+                    driver
+                        .check(
+                            "cuMemcpyHtoD_v2",
+                            (driver.upload)(
+                                geometry.row.address + sentinel_bytes,
+                                tail_probe.as_ptr().cast(),
+                                tail_probe.len(),
+                            ),
+                        )
+                        .unwrap();
+                    driver
+                        .check("cuCtxSynchronize", (driver.context_sync)())
+                        .unwrap();
+                    let mut g0_seen = vec![0u8; probe.len()];
+                    driver
+                        .check(
+                            "cuMemcpyDtoH_v2",
+                            (driver.download)(
+                                g0_seen.as_mut_ptr().cast(),
+                                geometry.row.address,
+                                g0_seen.len(),
+                            ),
+                        )
+                        .unwrap();
+                    assert_eq!(
+                        g0_seen, probe,
+                        "writing row 0 partial tail corrupted aliased granule 0"
+                    );
+                    let mut row1_seen = vec![0u8; geometry.row.unit_bytes as usize];
+                    driver
+                        .check(
+                            "cuMemcpyDtoH_v2",
+                            (driver.download)(
+                                row1_seen.as_mut_ptr().cast(),
+                                geometry.row.address + geometry.row.unit_bytes,
+                                row1_seen.len(),
+                            ),
+                        )
+                        .unwrap();
+                    assert_eq!(
+                        row1_seen, expected[1],
+                        "row 0 writes corrupted row 1 inside the shared boundary granule"
+                    );
+                }
             }
+        }
+    }
+
+    #[test]
+    #[ignore = "requires an assigned CUDA_VISIBLE_DEVICES GPU"]
+    fn cuda_sentinel_row_with_exact_granule_stride_maps_without_tail() {
+        use super::super::{
+            driver::Driver,
+            format::{Allocation, Context},
+        };
+        let driver = Driver::load().unwrap();
+        unsafe {
+            driver.check("cuInit", (driver.init)(0)).unwrap();
+            let mut device = 0;
+            driver
+                .check("cuDeviceGet", (driver.device)(&mut device, 0))
+                .unwrap();
+            let mut architecture = [0; 2];
+            for (value, attribute) in architecture.iter_mut().zip([75, 76]) {
+                driver
+                    .check(
+                        "cuDeviceGetAttribute",
+                        (driver.device_attribute)(value, attribute, device),
+                    )
+                    .unwrap();
+            }
+            let mut core = Core {
+                resources: Default::default(),
+                events: vec![],
+                architecture,
+                modules: vec![],
+                functions: vec![],
+                graphs: vec![],
+                reservations: vec![],
+                execution: None,
+                context: Context::default(),
+                allocations: vec![],
+            };
+            let mut owner = NativeResources::initialize(&core, 0).unwrap();
+            let properties = AllocationProperties {
+                kind: 1,
+                handles: 0,
+                location: Location { kind: 1, device },
+                windows: std::ptr::null_mut(),
+                flags: [0; 8],
+            };
+            let mut alignment = 0;
+            driver
+                .check(
+                    "cuMemGetAllocationGranularity",
+                    (driver.granularity)(&mut alignment, &properties, 0),
+                )
+                .unwrap();
+            let alignment = alignment as u64;
+            // execution == 1 with row_bytes == 2 * alignment exercises the tail == 0 path:
+            // fixed_bytes == sentinel_bytes == 2 * alignment, snapshots start right after row 0.
+            let mut geometry = geometry(2 * alignment, &vec![alignment / 8; 4], 64, 3);
+            for plane in std::iter::once(&mut geometry.row).chain(&mut geometry.planes) {
+                let units = if plane.name == "rows" { 3 } else { 64 };
+                let bytes = (units * plane.unit_bytes).div_ceil(alignment) * alignment;
+                driver
+                    .check(
+                        "cuMemAddressReserve",
+                        (driver.reserve)(&mut plane.address, bytes as usize, 0, 0, 0),
+                    )
+                    .unwrap();
+                owner.reservations.push((plane.address, bytes as usize));
+                core.allocations.push(Allocation {
+                    name: plane.name.clone(),
+                    nbytes: bytes as usize,
+                    alignment: alignment as usize,
+                    file: None,
+                    data_spans: vec![],
+                    sources: vec![],
+                    relocations: vec![],
+                    address: Some(plane.address),
+                    memory: Memory::Device,
+                    sizing: None,
+                });
+            }
+            let alignments = vec![alignment; geometry.planes.len()];
+            let layout = Layout::new(&geometry, 1, &alignments, alignment).unwrap();
+            assert_eq!(layout.fixed_segments(), (2, alignment, 0));
+            layout.verify_physical_invariants(&geometry, 1);
+            owner
+                .allocate_shared_cache(&core, &geometry, &layout)
+                .unwrap();
+
+            let mut row0 = vec![0xFFu8; geometry.row.unit_bytes as usize];
+            driver
+                .check(
+                    "cuMemcpyDtoH_v2",
+                    (driver.download)(row0.as_mut_ptr().cast(), geometry.row.address, row0.len()),
+                )
+                .unwrap();
+            assert!(row0.iter().all(|&b| b == 0));
+
+            let row1 = vec![0x7Bu8; geometry.row.unit_bytes as usize];
+            driver
+                .check(
+                    "cuMemcpyHtoD_v2",
+                    (driver.upload)(
+                        geometry.row.address + geometry.row.unit_bytes,
+                        row1.as_ptr().cast(),
+                        row1.len(),
+                    ),
+                )
+                .unwrap();
+            let probe = vec![0xA3u8; 4096];
+            driver
+                .check(
+                    "cuMemcpyHtoD_v2",
+                    (driver.upload)(geometry.row.address, probe.as_ptr().cast(), probe.len()),
+                )
+                .unwrap();
+            driver
+                .check("cuCtxSynchronize", (driver.context_sync)())
+                .unwrap();
+            let mut g1_seen = vec![0u8; probe.len()];
+            driver
+                .check(
+                    "cuMemcpyDtoH_v2",
+                    (driver.download)(
+                        g1_seen.as_mut_ptr().cast(),
+                        geometry.row.address + alignment,
+                        g1_seen.len(),
+                    ),
+                )
+                .unwrap();
+            assert_eq!(g1_seen, probe);
+            let mut row1_seen = vec![0u8; row1.len()];
+            driver
+                .check(
+                    "cuMemcpyDtoH_v2",
+                    (driver.download)(
+                        row1_seen.as_mut_ptr().cast(),
+                        geometry.row.address + geometry.row.unit_bytes,
+                        row1_seen.len(),
+                    ),
+                )
+                .unwrap();
+            assert_eq!(row1_seen, row1);
         }
     }
 
@@ -1684,6 +1980,58 @@ mod tests {
             layout.verify_physical_invariants(geo, execution);
         }
     }
+
+    #[test]
+    fn sentinel_row_aliases_full_granules_onto_one_page() {
+        let align = 2 << 20;
+        let row_bytes = 82_143_488;
+        assert_eq!(sentinel_saved_bytes(row_bytes, align), 38 * align);
+        assert_eq!(sentinel_saved_bytes(align, align), 0);
+        assert_eq!(sentinel_saved_bytes(align - 4096, align), 0);
+        let g = geometry(row_bytes, &[3_276_800, 204_800], 256, 4);
+        let layout = Layout::new(&g, 2, &[align, align], align).unwrap();
+        assert_eq!(layout.sentinel_granules, 39);
+        assert_eq!(layout.fixed_bytes, 158 << 20);
+        assert_eq!(layout.fixed_segments(), (39, align, 80 << 20));
+        layout.verify_physical_invariants(&g, 2);
+        // Handle charge accounts for the 39 aliased sentinel mappings + 1 shared handle +
+        // 1 handle and 1 mapping for the non-sentinel tail (Row 0 tail + Row 1).
+        let base_chunks: u64 = layout
+            .chunks
+            .iter()
+            .map(|c| 2 + u64::from(c.row_bytes != 0))
+            .sum();
+        assert_eq!(
+            layout.handle_charge(1, &[1, 1]).unwrap(),
+            (1 + 39) + 2 + base_chunks
+        );
+
+        // Exact-granule single execution row: fixed_bytes == sentinel_bytes, tail == 0.
+        let exact_geo = geometry(2 * align, &[align / 2, align / 4], 64, 3);
+        let exact_layout = Layout::new(&exact_geo, 1, &[align, align], align).unwrap();
+        assert_eq!(exact_layout.fixed_segments(), (2, align, 0));
+        exact_layout.verify_physical_invariants(&exact_geo, 1);
+        let exact_chunks: u64 = exact_layout
+            .chunks
+            .iter()
+            .map(|c| 2 + u64::from(c.row_bytes != 0))
+            .sum();
+        assert_eq!(
+            exact_layout.handle_charge(1, &[1, 1]).unwrap(),
+            (1 + 2) + exact_chunks
+        );
+
+        // Zero execution rows: fixed_bytes == 0 must leave sentinel_granules == 0.
+        let zero_exec = Layout::new(&exact_geo, 0, &[align, align], align).unwrap();
+        assert_eq!(zero_exec.fixed_segments(), (1, 0, 0));
+        zero_exec.verify_physical_invariants(&exact_geo, 0);
+        let zero_chunks: u64 = zero_exec
+            .chunks
+            .iter()
+            .map(|c| 2 + u64::from(c.row_bytes != 0))
+            .sum();
+        assert_eq!(zero_exec.handle_charge(1, &[1, 1]).unwrap(), zero_chunks);
+    }
 }
 
 impl NativeResources {
@@ -1714,14 +2062,30 @@ impl NativeResources {
                     },
                 );
             }
-            self.map_cache_chunk(
-                layout.fixed_bytes,
-                &[(
-                    geometry.row.name.as_str(),
-                    geometry.row.address,
-                    layout.fixed_bytes,
-                )],
-            )?;
+            let (count, granule, tail) = layout.fixed_segments();
+            if granule > 0 {
+                let mappings: Vec<_> = (0..count)
+                    .map(|i| {
+                        (
+                            geometry.row.name.as_str(),
+                            geometry.row.address + i * granule,
+                            granule,
+                        )
+                    })
+                    .collect();
+                self.map_cache_chunk(granule, &mappings)?;
+            }
+            if tail > 0 {
+                let tail_offset = count * granule;
+                self.map_cache_chunk(
+                    tail,
+                    &[(
+                        geometry.row.name.as_str(),
+                        geometry.row.address + tail_offset,
+                        tail,
+                    )],
+                )?;
+            }
             for chunk in &layout.chunks {
                 let plane = &geometry.planes[chunk.plane];
                 let mut mappings = vec![(
@@ -1742,10 +2106,22 @@ impl NativeResources {
                 self.grant_storage_access(&plane.name)?;
             }
             // Zero each physical byte once, before any graph or transfer can read an alias.
-            self.driver.check(
-                "cuMemsetD8_v2",
-                (self.driver.zero)(geometry.row.address, 0, layout.fixed_bytes as usize),
-            )?;
+            if granule > 0 {
+                self.driver.check(
+                    "cuMemsetD8_v2",
+                    (self.driver.zero)(geometry.row.address, 0, granule as usize),
+                )?;
+            }
+            if tail > 0 {
+                self.driver.check(
+                    "cuMemsetD8_v2",
+                    (self.driver.zero)(
+                        geometry.row.address + count * granule,
+                        0,
+                        tail as usize,
+                    ),
+                )?;
+            }
             for plane in &geometry.planes {
                 let bytes = self.allocations[&plane.name].nbytes;
                 self.driver
