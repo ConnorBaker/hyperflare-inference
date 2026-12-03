@@ -6,6 +6,7 @@
 
 from enum import IntEnum
 import math
+import numbers
 import struct
 
 from . import runtime_core_pb2 as p
@@ -205,25 +206,32 @@ def model_contract(*, vocabulary, input_vocabulary=None, vision=None, page_token
     return result
 
 
+def _is_int(value):
+    return isinstance(value, numbers.Integral) and not isinstance(value, bool)
+
+
 def _validate_codec_encoding(value, *, offset, length, label):
-    if isinstance(value, bool) or not isinstance(value, int):
+    if not _is_int(value):
         raise ValueError(f"codec encoding for {label} must be an integer CodecEncoding")
+    raw_encoding = int(value)
     try:
-        encoding = CodecEncoding(value)
+        encoding = CodecEncoding(raw_encoding)
     except ValueError as error:
-        raise ValueError(f"unsupported codec encoding {value} for {label}") from error
-    if isinstance(offset, bool) or not isinstance(offset, int) or offset < 0:
+        raise ValueError(f"unsupported codec encoding {raw_encoding} for {label}") from error
+    if not _is_int(offset) or int(offset) < 0:
         raise ValueError(f"codec field offset for {label} must be a nonnegative integer")
-    if isinstance(length, bool) or not isinstance(length, int) or length <= 0:
+    if not _is_int(length) or int(length) <= 0:
         raise ValueError(f"codec field length for {label} must be a positive integer")
-    if length % encoding.block_bytes != 0:
+    offset_int = int(offset)
+    length_int = int(length)
+    if length_int % encoding.block_bytes != 0:
         raise ValueError(
-            f"codec field {label} length {length} is not a multiple of "
+            f"codec field {label} length {length_int} is not a multiple of "
             f"{encoding.name} block size {encoding.block_bytes}"
         )
-    if offset % encoding.offset_alignment != 0:
+    if offset_int % encoding.offset_alignment != 0:
         raise ValueError(
-            f"codec field {label} offset {offset} is not aligned to "
+            f"codec field {label} offset {offset_int} is not aligned to "
             f"{encoding.offset_alignment} bytes for {encoding.name}"
         )
     return int(encoding)
@@ -253,11 +261,11 @@ def codec_layout(pool, regions, buffers, *, field_encoding=None, state_buffer=No
     are skipped from the paged-plane loop and select the buffer name for
     ``pool.layout.regions`` when ``state_buffer`` is omitted.
     """
+    if state_buffer is not None and (not isinstance(state_buffer, str) or not state_buffer):
+        raise ValueError("state_buffer must be a nonempty string")
     row_regions = getattr(pool.layout, "regions", ())
     if field_encoding is None or not row_regions:
         return None
-    if state_buffer is not None and (not isinstance(state_buffer, str) or not state_buffer):
-        raise ValueError("state_buffer must be a nonempty string")
     continuation_buffer = None
     page_regions = []
     for region in regions:
@@ -282,24 +290,28 @@ def codec_layout(pool, regions, buffers, *, field_encoding=None, state_buffer=No
     fields = []
     previous_end = 0
     for r in sorted(row_regions, key=lambda item: item.offset):
-        if isinstance(r.offset, bool) or not isinstance(r.offset, int) or isinstance(r.nbytes, bool) or not isinstance(r.nbytes, int):
+        if not _is_int(r.offset) or not _is_int(r.nbytes):
             raise ValueError(f"continuation state region {r.name!r} requires integer offset and nbytes")
-        if r.offset < previous_end or r.nbytes <= 0:
+        r_offset = int(r.offset)
+        r_nbytes = int(r.nbytes)
+        if r_offset < previous_end or r_nbytes <= 0:
             raise ValueError(f"continuation state region {r.name!r} has invalid or overlapping extent")
-        if row_bytes is not None and r.offset + r.nbytes > row_bytes:
+        if row_bytes is not None and r_offset + r_nbytes > row_bytes:
             raise ValueError(f"continuation state region {r.name!r} exceeds row_bytes {row_bytes}")
         encoding = _validate_codec_encoding(
             field_encoding(r.name, r.dtype, r.shape),
-            offset=r.offset,
-            length=r.nbytes,
+            offset=r_offset,
+            length=r_nbytes,
             label=f"{row_buffer}:{r.name}",
         )
-        fields.append(dict(buffer=row_buffer, offset=r.offset, length=r.nbytes, encoding=encoding))
-        previous_end = r.offset + r.nbytes
-    seen_buffers = {row_buffer}
+        fields.append(dict(buffer=row_buffer, offset=r_offset, length=r_nbytes, encoding=encoding))
+        previous_end = r_offset + r_nbytes
+    seen_buffers = set()
     for region in page_regions:
         view = region["storage"]
         name = view["buffer"]
+        if name == row_buffer:
+            raise ValueError(f"paged codec field {name!r} collides with continuation state buffer")
         if name in seen_buffers:
             raise ValueError(f"duplicate codec layout buffer {name!r}")
         seen_buffers.add(name)

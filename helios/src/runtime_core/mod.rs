@@ -777,11 +777,17 @@ impl NativeResources {
                         worker.worker_sm_count,
                         reserve_codec_partition,
                     )?;
-                    let (worker_context, compute_context) =
-                        (partition.worker_context, partition.compute_context);
+                    let (worker_context, compute_context, codec_context) = (
+                        partition.worker_context,
+                        partition.compute_context,
+                        partition.codec_context,
+                    );
                     self.green_partition = Some(partition);
                     apply_context_settings(&driver, worker_context, &core.context)?;
                     apply_context_settings(&driver, compute_context, &core.context)?;
+                    if !codec_context.is_null() {
+                        apply_context_settings(&driver, codec_context, &core.context)?;
+                    }
                 }
             }
             driver.check("cuCtxSetCurrent", (driver.context_set)(self.context))?;

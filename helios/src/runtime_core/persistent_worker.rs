@@ -91,27 +91,28 @@ fn plan_sm_split(
         .max(min_partition)
         .checked_next_multiple_of(coscheduled)
         .ok_or_else(|| invalid("persistent worker SM request overflows alignment"))?;
-    let aligned_codec = if reserve_codec_partition {
-        min_partition
-            .checked_next_multiple_of(coscheduled)
-            .ok_or_else(|| invalid("GPU codec SM partition overflows alignment"))?
-    } else {
-        0
-    };
+    let aligned_codec = reserve_codec_partition
+        .then(|| {
+            min_partition
+                .checked_next_multiple_of(coscheduled)
+                .ok_or_else(|| invalid("GPU codec SM partition overflows alignment"))
+        })
+        .transpose()?;
     let reserved_sms = aligned_worker
-        .checked_add(aligned_codec)
+        .checked_add(aligned_codec.unwrap_or(0))
         .ok_or_else(|| invalid("persistent worker SM request overflows alignment"))?;
     if reserved_sms >= total_sms || total_sms - reserved_sms < min_partition {
-        if reserve_codec_partition {
-            return Err(invalid(format!(
-                "persistent worker ({aligned_worker} SMs) and GPU codec partition ({aligned_codec} SMs) at co-scheduled alignment {coscheduled} out of {total_sms} leave insufficient structured compute SMs; use --lossless-kv-compression cpu"
-            )));
-        }
-        return Err(invalid(format!(
-            "persistent worker requested {requested_worker_sms} SMs (aligned to {aligned_worker} at co-scheduled alignment {coscheduled}) out of {total_sms}, leaving insufficient structured compute SMs"
-        )));
+        let message = match aligned_codec {
+            Some(codec_sms) => format!(
+                "persistent worker ({aligned_worker} SMs) and GPU codec partition ({codec_sms} SMs) at co-scheduled alignment {coscheduled} out of {total_sms} leave insufficient structured compute SMs for GPU checkpoint compression; use --lossless-kv-compression cpu"
+            ),
+            None => format!(
+                "persistent worker requested {requested_worker_sms} SMs (aligned to {aligned_worker} at co-scheduled alignment {coscheduled}) out of {total_sms}, leaving insufficient structured compute SMs"
+            ),
+        };
+        return Err(invalid(message));
     }
-    let mut base_params = Vec::with_capacity(if reserve_codec_partition { 3 } else { 2 });
+    let mut base_params = Vec::with_capacity(if aligned_codec.is_some() { 3 } else { 2 });
     base_params.push(DevSmResourceGroupParams {
         sm_count: aligned_worker,
         coscheduled_sm_count: coscheduled,
@@ -119,18 +120,16 @@ fn plan_sm_split(
         flags: 0,
         reserved: [0; 12],
     });
-    let codec_index = if reserve_codec_partition {
+    let codec_index = aligned_codec.map(|codec_sms| {
         base_params.push(DevSmResourceGroupParams {
-            sm_count: aligned_codec,
+            sm_count: codec_sms,
             coscheduled_sm_count: coscheduled,
             preferred_coscheduled_sm_count: 0,
             flags: 0,
             reserved: [0; 12],
         });
-        Some(1)
-    } else {
-        None
-    };
+        1
+    });
     let compute_index = base_params.len();
     base_params.push(DevSmResourceGroupParams {
         sm_count: 0,
@@ -880,6 +879,73 @@ mod tests {
         }
     }
 
+    struct TestFiles(std::collections::HashMap<String, Vec<u8>>);
+
+    impl super::super::payload::Files for TestFiles {
+        fn span<'a>(
+            &self,
+            _core: &'a super::super::format::Core,
+            _key: &str,
+        ) -> Result<&'a super::super::protobuf::wire::Span> {
+            Err(invalid("unused test span"))
+        }
+        fn source(
+            &self,
+            _span: &super::super::protobuf::wire::Span,
+        ) -> Result<(&super::super::archive::PayloadFile, u64)> {
+            Err(invalid("unused test source"))
+        }
+        fn read(&self, _core: &super::super::format::Core, key: &str) -> Result<Vec<u8>> {
+            self.0
+                .get(key)
+                .cloned()
+                .ok_or_else(|| invalid(format!("missing test resource {key}")))
+        }
+        fn records<'a>(
+            &'a self,
+            _core: &super::super::format::Core,
+            key: &str,
+        ) -> Result<super::super::payload::RecordReader<'a>> {
+            let bytes = self
+                .0
+                .get(key)
+                .cloned()
+                .ok_or_else(|| invalid(format!("missing test record resource {key}")))?;
+            Ok(super::super::payload::RecordReader::Slice { bytes, position: 0 })
+        }
+        fn path(&self) -> &std::path::Path {
+            std::path::Path::new("")
+        }
+        fn source_index(&self, _span: &super::super::protobuf::wire::Span) -> Result<usize> {
+            Err(invalid("unused test source_index"))
+        }
+        fn asset_path(
+            &self,
+            _span: &super::super::protobuf::wire::Span,
+        ) -> Result<std::path::PathBuf> {
+            Err(invalid("unused test asset_path"))
+        }
+        fn release_page_cache(&self) {}
+        fn retained_files(&self) -> Result<Vec<std::sync::Arc<std::fs::File>>> {
+            Ok(Vec::new())
+        }
+        fn direct_files(
+            &self,
+        ) -> Box<dyn Iterator<Item = Result<std::sync::Arc<std::fs::File>>> + '_> {
+            Box::new(std::iter::empty())
+        }
+        fn validate(&self, _core: &super::super::format::Core) -> Result<()> {
+            Ok(())
+        }
+        fn resource_reader<'a>(
+            &'a self,
+            _core: &super::super::format::Core,
+            _key: &str,
+        ) -> Result<Box<dyn std::io::Read + 'a>> {
+            Err(invalid("unused test resource_reader"))
+        }
+    }
+
     #[test]
     fn lifecycle_start_is_idempotent_and_stop_signals_flag_once() {
         let flag = AtomicU32::new(7);
@@ -1272,68 +1338,13 @@ mod tests {
     fn cuda_green_context_persistent_worker_runs_concurrently_with_cooperative_compute_and_drains_cleanly()
      {
         use super::super::NativeResources;
-        use super::super::archive::PayloadFile;
         use super::super::format::{
             Allocation, Context, Core, Function, Graph, Memory, Module, Reservation,
         };
-        use super::super::payload::{Files, RecordReader};
         use super::super::protobuf::wire;
         use prost::Message;
         use std::collections::HashMap;
         use std::time::{Duration, Instant};
-
-        struct TestFiles(HashMap<String, Vec<u8>>);
-
-        impl Files for TestFiles {
-            fn span<'a>(&self, _core: &'a Core, _key: &str) -> Result<&'a wire::Span> {
-                Err(invalid("unused test span"))
-            }
-            fn source(&self, _span: &wire::Span) -> Result<(&PayloadFile, u64)> {
-                Err(invalid("unused test source"))
-            }
-            fn read(&self, _core: &Core, key: &str) -> Result<Vec<u8>> {
-                self.0
-                    .get(key)
-                    .cloned()
-                    .ok_or_else(|| invalid(format!("missing test resource {key}")))
-            }
-            fn records<'a>(&'a self, _core: &Core, key: &str) -> Result<RecordReader<'a>> {
-                let bytes = self
-                    .0
-                    .get(key)
-                    .cloned()
-                    .ok_or_else(|| invalid(format!("missing test record resource {key}")))?;
-                Ok(RecordReader::Slice { bytes, position: 0 })
-            }
-            fn path(&self) -> &std::path::Path {
-                std::path::Path::new("")
-            }
-            fn source_index(&self, _span: &wire::Span) -> Result<usize> {
-                Err(invalid("unused test source_index"))
-            }
-            fn asset_path(&self, _span: &wire::Span) -> Result<std::path::PathBuf> {
-                Err(invalid("unused test asset_path"))
-            }
-            fn release_page_cache(&self) {}
-            fn retained_files(&self) -> Result<Vec<std::sync::Arc<std::fs::File>>> {
-                Ok(Vec::new())
-            }
-            fn direct_files(
-                &self,
-            ) -> Box<dyn Iterator<Item = Result<std::sync::Arc<std::fs::File>>> + '_> {
-                Box::new(std::iter::empty())
-            }
-            fn validate(&self, _core: &Core) -> Result<()> {
-                Ok(())
-            }
-            fn resource_reader<'a>(
-                &'a self,
-                _core: &Core,
-                _key: &str,
-            ) -> Result<Box<dyn std::io::Read + 'a>> {
-                Err(invalid("unused test resource_reader"))
-            }
-        }
 
         let driver = Driver::load().unwrap();
         let (major, minor, total_sms, max_smem_per_sm, max_smem_optin) = unsafe {
@@ -1848,65 +1859,11 @@ extern "C" __global__ void cluster_2cta(int* out) {
 
         use prost::Message;
 
-        use super::super::archive::PayloadFile;
         use super::super::driver::Driver;
         use super::super::format::{Allocation, Context, Core, Function, Graph, Memory, Module, Reservation};
-        use super::super::payload::{Files, RecordReader};
         use super::super::protobuf::wire;
         use super::super::NativeResources;
         use crate::execution::GraphExecutor;
-
-        struct TestFiles(HashMap<String, Vec<u8>>);
-        impl Files for TestFiles {
-            fn span<'a>(&self, _core: &'a Core, _key: &str) -> Result<&'a wire::Span> {
-                Err(invalid("unused test span"))
-            }
-            fn source(&self, _span: &wire::Span) -> Result<(&PayloadFile, u64)> {
-                Err(invalid("unused test source"))
-            }
-            fn read(&self, _core: &Core, key: &str) -> Result<Vec<u8>> {
-                self.0
-                    .get(key)
-                    .cloned()
-                    .ok_or_else(|| invalid(format!("missing test blob {key}")))
-            }
-            fn records<'a>(&'a self, _core: &Core, key: &str) -> Result<RecordReader<'a>> {
-                let bytes = self
-                    .0
-                    .get(key)
-                    .cloned()
-                    .ok_or_else(|| invalid(format!("missing test record resource {key}")))?;
-                Ok(RecordReader::Slice { bytes, position: 0 })
-            }
-            fn path(&self) -> &std::path::Path {
-                std::path::Path::new("")
-            }
-            fn source_index(&self, _span: &wire::Span) -> Result<usize> {
-                Err(invalid("unused test source_index"))
-            }
-            fn asset_path(&self, _span: &wire::Span) -> Result<std::path::PathBuf> {
-                Err(invalid("unused test asset_path"))
-            }
-            fn release_page_cache(&self) {}
-            fn retained_files(&self) -> Result<Vec<std::sync::Arc<std::fs::File>>> {
-                Ok(Vec::new())
-            }
-            fn direct_files(
-                &self,
-            ) -> Box<dyn Iterator<Item = Result<std::sync::Arc<std::fs::File>>> + '_> {
-                Box::new(std::iter::empty())
-            }
-            fn validate(&self, _core: &Core) -> Result<()> {
-                Ok(())
-            }
-            fn resource_reader<'a>(
-                &'a self,
-                _core: &Core,
-                _key: &str,
-            ) -> Result<Box<dyn std::io::Read + 'a>> {
-                Err(invalid("unused test resource_reader"))
-            }
-        }
 
         let driver = Driver::load().unwrap();
         let (major, minor, total_sms) = unsafe {
@@ -2296,64 +2253,10 @@ extern "C" __global__ void step_emit_completion(
         use prost::Message;
 
         use super::super::NativeResources;
-        use super::super::archive::PayloadFile;
         use super::super::format::{
             Allocation, Context, Core, Function, Graph, Memory, Module, Reservation,
         };
-        use super::super::payload::{Files, RecordReader};
         use super::super::protobuf::wire;
-
-        struct TestFiles(HashMap<String, Vec<u8>>);
-        impl Files for TestFiles {
-            fn span<'a>(&self, _core: &'a Core, _key: &str) -> Result<&'a wire::Span> {
-                Err(invalid("unused test span"))
-            }
-            fn source(&self, _span: &wire::Span) -> Result<(&PayloadFile, u64)> {
-                Err(invalid("unused test source"))
-            }
-            fn read(&self, _core: &Core, key: &str) -> Result<Vec<u8>> {
-                self.0
-                    .get(key)
-                    .cloned()
-                    .ok_or_else(|| invalid(format!("missing test blob {key}")))
-            }
-            fn records<'a>(&'a self, _core: &Core, key: &str) -> Result<RecordReader<'a>> {
-                let bytes = self
-                    .0
-                    .get(key)
-                    .cloned()
-                    .ok_or_else(|| invalid(format!("missing test record resource {key}")))?;
-                Ok(RecordReader::Slice { bytes, position: 0 })
-            }
-            fn path(&self) -> &std::path::Path {
-                std::path::Path::new("")
-            }
-            fn source_index(&self, _span: &wire::Span) -> Result<usize> {
-                Err(invalid("unused test source_index"))
-            }
-            fn asset_path(&self, _span: &wire::Span) -> Result<std::path::PathBuf> {
-                Err(invalid("unused test asset_path"))
-            }
-            fn release_page_cache(&self) {}
-            fn retained_files(&self) -> Result<Vec<std::sync::Arc<std::fs::File>>> {
-                Ok(Vec::new())
-            }
-            fn direct_files(
-                &self,
-            ) -> Box<dyn Iterator<Item = Result<std::sync::Arc<std::fs::File>>> + '_> {
-                Box::new(std::iter::empty())
-            }
-            fn validate(&self, _core: &Core) -> Result<()> {
-                Ok(())
-            }
-            fn resource_reader<'a>(
-                &'a self,
-                _core: &Core,
-                _key: &str,
-            ) -> Result<Box<dyn std::io::Read + 'a>> {
-                Err(invalid("unused test resource_reader"))
-            }
-        }
 
         let driver = Arc::new(Driver::load().unwrap());
         let (major, minor, total_sms) = unsafe {
@@ -2596,11 +2499,9 @@ extern "C" __global__ void worker_ignore_stop(
     fn cuda_green_context_three_way_gpu_codec_runs_concurrently_with_persistent_worker_and_cooperative_compute()
     {
         use super::super::NativeResources;
-        use super::super::archive::PayloadFile;
         use super::super::format::{
             Allocation, Context, Core, Function, Graph, Memory, Module,
         };
-        use super::super::payload::{Files, RecordReader};
         use super::super::protobuf::wire;
         use crate::offload::GpuRankCodec;
         use flare_selene::shared::{
@@ -2611,59 +2512,6 @@ extern "C" __global__ void worker_ignore_stop(
         use prost::Message;
         use std::collections::HashMap;
         use std::sync::atomic::{AtomicBool, AtomicU64};
-
-        struct TestFiles(HashMap<String, Vec<u8>>);
-
-        impl Files for TestFiles {
-            fn span<'a>(&self, _core: &'a Core, _key: &str) -> Result<&'a wire::Span> {
-                Err(invalid("unused test span"))
-            }
-            fn source(&self, _span: &wire::Span) -> Result<(&PayloadFile, u64)> {
-                Err(invalid("unused test source"))
-            }
-            fn read(&self, _core: &Core, key: &str) -> Result<Vec<u8>> {
-                self.0
-                    .get(key)
-                    .cloned()
-                    .ok_or_else(|| invalid(format!("missing test resource {key}")))
-            }
-            fn records<'a>(&'a self, _core: &Core, key: &str) -> Result<RecordReader<'a>> {
-                let bytes = self
-                    .0
-                    .get(key)
-                    .cloned()
-                    .ok_or_else(|| invalid(format!("missing test record resource {key}")))?;
-                Ok(RecordReader::Slice { bytes, position: 0 })
-            }
-            fn path(&self) -> &std::path::Path {
-                std::path::Path::new("")
-            }
-            fn source_index(&self, _span: &wire::Span) -> Result<usize> {
-                Err(invalid("unused test source_index"))
-            }
-            fn asset_path(&self, _span: &wire::Span) -> Result<std::path::PathBuf> {
-                Err(invalid("unused test asset_path"))
-            }
-            fn release_page_cache(&self) {}
-            fn retained_files(&self) -> Result<Vec<std::sync::Arc<std::fs::File>>> {
-                Ok(Vec::new())
-            }
-            fn direct_files(
-                &self,
-            ) -> Box<dyn Iterator<Item = Result<std::sync::Arc<std::fs::File>>> + '_> {
-                Box::new(std::iter::empty())
-            }
-            fn validate(&self, _core: &Core) -> Result<()> {
-                Ok(())
-            }
-            fn resource_reader<'a>(
-                &'a self,
-                _core: &Core,
-                _key: &str,
-            ) -> Result<Box<dyn std::io::Read + 'a>> {
-                Err(invalid("unused test resource_reader"))
-            }
-        }
 
         let driver = Driver::load().unwrap();
         let (major, minor, total_sms, max_smem_per_sm, max_smem_optin) = unsafe {
@@ -2960,7 +2808,8 @@ extern "C" __global__ void coop_all_sms(int* state, int step) {
             ],
             context: Context {
                 flags: 0x08,
-                ..Context::default()
+                cache: 0,
+                limits: vec![[0, 4096]],
             },
             reservations: vec![],
             execution: Some(wire::Execution {
@@ -3004,6 +2853,21 @@ extern "C" __global__ void coop_all_sms(int* state, int step) {
         assert_eq!(owner.offload_context(), partition.codec_context);
         assert_ne!(owner.offload_context(), owner.execution_context());
         assert_ne!(owner.offload_context(), owner.context);
+        assert_eq!(
+            unsafe { query_context_limit(&driver, partition.worker_context, 0) },
+            4096,
+            "worker Green Context did not receive recorded CU_LIMIT_STACK_SIZE"
+        );
+        assert_eq!(
+            unsafe { query_context_limit(&driver, partition.compute_context, 0) },
+            4096,
+            "compute Green Context did not receive recorded CU_LIMIT_STACK_SIZE"
+        );
+        assert_eq!(
+            unsafe { query_context_limit(&driver, partition.codec_context, 0) },
+            4096,
+            "codec Green Context did not receive recorded CU_LIMIT_STACK_SIZE"
+        );
 
         // 3. Load GpuRankCodec on codec_context BEFORE starting the persistent worker (#698).
         let row_bytes = 16 * 65_536 + 65_536; // 16 FP32 128x128 matrices + 64 KiB BF16

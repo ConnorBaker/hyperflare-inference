@@ -205,6 +205,43 @@ class CodecLayoutTest(unittest.TestCase):
                 {},
                 field_encoding=contract.default_field_encoding,
             )
+        with self.assertRaisesRegex(ValueError, "collides with continuation state buffer"):
+            contract.codec_layout(
+                pool,
+                [dict(kind=wire.PAGED_KEY_VALUE, storage=contract.state_view("state_pool", 16384))],
+                {"state_pool": HalfPage()},
+                field_encoding=contract.default_field_encoding,
+            )
+        with self.assertRaisesRegex(ValueError, "state_buffer must be a nonempty string"):
+            contract.codec_layout(
+                SimpleNamespace(layout=SimpleNamespace(row_bytes=32)),
+                [],
+                {},
+                state_buffer="",
+            )
+
+    def test_accepts_integral_scalars_from_external_recipes(self):
+        import numpy as np
+
+        row = SimpleNamespace(
+            name="layer0.recurrent",
+            shape=(1, 128, 128),
+            dtype="torch.float32",
+            offset=np.int64(0),
+            nbytes=np.int64(65536),
+        )
+        pool = SimpleNamespace(layout=SimpleNamespace(regions=[row], row_bytes=65536))
+        encoded = contract.codec_layout(
+            pool,
+            [],
+            {},
+            field_encoding=lambda *_: np.int32(1),
+        )
+        layout = ParseDict(encoded, wire.CodecLayout())
+        self.assertEqual(
+            [(f.buffer, f.offset, f.length, f.encoding) for f in layout.fields],
+            [("state_pool", 0, 65536, 1)],
+        )
 
     def test_default_field_encoding_is_conservative(self):
         enc = contract.default_field_encoding

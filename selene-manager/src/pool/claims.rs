@@ -634,12 +634,9 @@ impl Core {
         ) else {
             return refuse(self, v2::ClaimReason::ChainGap);
         };
-        let requester_mp = self.sessions[&sid].ranks.is_some();
         let source_mp = matches!(source, SourceId::Instance(_))
             && self.sessions[&source_sid].ranks.is_some();
-        let packed_caps = (!requester_mp && !source_mp)
-            .then_some(self.sessions[&sid].codec.as_ref())
-            .flatten();
+        let packed_caps = super::core::packed_caps(&self.sessions, sid, source_mp);
         if walk.nodes.iter().any(|n| {
             !flare_selene::shared::packed::permits_holding(
                 packed_caps,
@@ -919,14 +916,11 @@ impl Core {
             Ok(GetAnswer::Leased {
                 windows, packed, ..
             }) => {
-                let caps = (claim.mp.req.layout.world() == 1)
-                    .then(|| {
-                        self.sessions
-                            .get(&claim.requester_sid)
-                            .filter(|s| s.ranks.is_none())
-                            .and_then(|s| s.codec.as_ref())
-                    })
-                    .flatten();
+                let caps = super::core::packed_caps(
+                    &self.sessions,
+                    claim.requester_sid,
+                    claim.mp.req.layout.world() > 1 || claim.mp.src.layout.world() > 1,
+                );
                 if packed.iter().flatten().any(|offer| {
                     !flare_selene::shared::packed::permits_offer(caps, offer)
                 }) {

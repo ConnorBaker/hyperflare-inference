@@ -817,8 +817,8 @@ impl NativeModel {
                 .sum::<u64>();
             let modules = cores.iter().map(|p| p.modules.len() as u64).sum::<u64>();
             let phase = progress.phase("Prepare kernels", Some(kernels + modules));
-            let reserve_codec_partition =
-                options.prefix_cache.enabled() && !model.gpu_codec_cubins.is_empty();
+            let reserve_codec_partition = options.prefix_cache.enabled()
+                && options.prefix_cache.compression == crate::offload::KvCompression::Gpu;
             model.parallel(&cores, &files, |rank, core, path| {
                 rank.prepare_kernels(
                     path,
