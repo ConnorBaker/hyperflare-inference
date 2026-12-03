@@ -214,9 +214,21 @@ impl Core {
                 ) else {
                     continue;
                 };
+                let source_mp = match source {
+                    SourceId::Manager => false,
+                    SourceId::Instance(id) => self
+                        .instances
+                        .get(&id)
+                        .and_then(|inst| inst.current)
+                        .and_then(|src_sid| self.sessions.get(&src_sid))
+                        .is_some_and(|src| src.ranks.is_some()),
+                };
+                let packed_caps = (session.ranks.is_none() && !source_mp)
+                    .then_some(session.codec.as_ref())
+                    .flatten();
                 if walk.nodes.iter().any(|n| {
                     !flare_selene::shared::packed::permits_holding(
-                        session.codec.as_ref(),
+                        packed_caps,
                         n.packed,
                         &n.required_profiles,
                     )

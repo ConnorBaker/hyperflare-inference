@@ -634,9 +634,15 @@ impl Core {
         ) else {
             return refuse(self, v2::ClaimReason::ChainGap);
         };
+        let requester_mp = self.sessions[&sid].ranks.is_some();
+        let source_mp = matches!(source, SourceId::Instance(_))
+            && self.sessions[&source_sid].ranks.is_some();
+        let packed_caps = (!requester_mp && !source_mp)
+            .then_some(self.sessions[&sid].codec.as_ref())
+            .flatten();
         if walk.nodes.iter().any(|n| {
             !flare_selene::shared::packed::permits_holding(
-                self.sessions[&sid].codec.as_ref(),
+                packed_caps,
                 n.packed,
                 &n.required_profiles,
             )
@@ -913,10 +919,14 @@ impl Core {
             Ok(GetAnswer::Leased {
                 windows, packed, ..
             }) => {
-                let caps = self
-                    .sessions
-                    .get(&claim.requester_sid)
-                    .and_then(|s| s.codec.as_ref());
+                let caps = (claim.mp.req.layout.world() == 1)
+                    .then(|| {
+                        self.sessions
+                            .get(&claim.requester_sid)
+                            .filter(|s| s.ranks.is_none())
+                            .and_then(|s| s.codec.as_ref())
+                    })
+                    .flatten();
                 if packed.iter().flatten().any(|offer| {
                     !flare_selene::shared::packed::permits_offer(caps, offer)
                 }) {
@@ -1168,7 +1178,7 @@ impl Core {
             return bad(self, v2::ClaimReason::RequesterLost);
         };
         let any_packed = ack.records.iter().any(|record| record.packed.is_some());
-        if any_packed && descriptor.ranks.len() >= 2 {
+        if any_packed && (claim.mp.req.layout.world() > 1 || claim.mp.src.layout.world() > 1) {
             return bad(self, v2::ClaimReason::CopyError);
         }
         if !any_packed && claim.retained {

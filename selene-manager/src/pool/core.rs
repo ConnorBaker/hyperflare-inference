@@ -618,10 +618,6 @@ impl Core {
         else {
             return refuse(v2::OpenStatus::InvalidScope, self);
         };
-        let codec = offered_codec
-            .as_ref()
-            .filter(|caps| caps.envelope_revision == flare_selene::shared::packed::REVISION)
-            .cloned();
         if open.manager_incarnation != self.incarnation {
             return refuse(v2::OpenStatus::StaleManager, self);
         }
@@ -644,6 +640,16 @@ impl Core {
                 }),
                 _ => return refuse(v2::OpenStatus::InvalidScope, self),
             }
+        };
+        // Multi-process sessions use the per-rank assembly pass and stay raw-only;
+        // retain offered_codec for RankAttach and reconnect compatibility checks.
+        let codec = if ranks.is_some() {
+            None
+        } else {
+            offered_codec
+                .as_ref()
+                .filter(|caps| caps.envelope_revision == flare_selene::shared::packed::REVISION)
+                .cloned()
         };
         let limits = &self.cfg.limits;
         let shm = peer.shared_memory(self.euid, self.egid);
