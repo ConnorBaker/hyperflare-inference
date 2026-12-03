@@ -1338,6 +1338,7 @@ mod tests {
                     execution: None,
                     context: Context::default(),
                     allocations: vec![],
+                    external_extents: vec![],
                 };
                 let mut owner = NativeResources::initialize(&core, 0).unwrap();
                 let properties = AllocationProperties {

@@ -400,6 +400,20 @@ uncommitted reservations for parked or in-flight writes
 ranking estimates, leaving `flare_host_cache_inbound_bytes_per_second` for the
 local store's measured restore rate.
 
+When a loaded core declares `Execution.async_transfers` channels, `/metrics`
+also exports lock-free per-channel gauges and counters labeled by `channel` and
+`rank`: `flare_async_transfer_device_pool_bytes`,
+`flare_async_transfer_host_pool_bytes`,
+`flare_async_transfer_submitted_cmds_total`,
+`flare_async_transfer_completed_cmds_total`,
+`flare_async_transfer_canceled_cmds_total`,
+`flare_async_transfer_rejected_cmds_total`,
+`flare_async_transfer_bytes_disk_to_host_total`,
+`flare_async_transfer_bytes_host_to_dev_total`,
+`flare_async_transfer_bytes_disk_to_dev_total`, and
+`flare_async_transfer_last_error`. Cores without async transfer channels omit
+these series.
+
 Dashboard DEPTH is the change in `verification_drafts` divided by the change in
 `verification_rounds` over the sampling window. It averages each request's planned
 draft-prefix length, including zero-draft rounds, rather than graph width or batch

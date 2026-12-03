@@ -311,6 +311,18 @@ pub(crate) fn execution_manifest(value: &Bound<'_, PyAny>) -> PyResult<Execution
         Err(error) if error.is_instance_of::<pyo3::exceptions::PyKeyError>(value.py()) => {}
         Err(error) => return Err(error),
     }
+    match value.get_item("async_transfers") {
+        Ok(channels) if !channels.is_none() => {
+            if channels.try_iter()?.next().is_some() {
+                return Err(PyValueError::new_err(
+                    "async transfer channels require native core serving (export a core and serve with flare run)",
+                ));
+            }
+        }
+        Ok(_) => {}
+        Err(error) if error.is_instance_of::<pyo3::exceptions::PyKeyError>(value.py()) => {}
+        Err(error) => return Err(error),
+    }
     Ok(ExecutionManifest {
         collectives: None,
         engram: crate::embedding_tables::binding(value)?,

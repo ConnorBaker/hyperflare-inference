@@ -991,6 +991,15 @@ impl ModelRuntime {
     pub fn persistent_worker_snapshot(&self) -> Option<crate::execution::PersistentWorkerSnapshot> {
         self.metrics.persistent_worker_snapshot()
     }
+    #[cfg(feature = "runtime-core")]
+    pub fn attach_async_transfers(
+        &self,
+        channels: Vec<Arc<crate::async_transfer::AsyncTransferRuntime>>,
+    ) {
+        if !channels.is_empty() {
+            let _ = self.metrics.async_transfers.set(channels);
+        }
+    }
     pub fn wait(&self, timeout: std::time::Duration) -> bool {
         let finished = self.finished.0.lock().unwrap_or_else(|e| e.into_inner());
         let _ = self

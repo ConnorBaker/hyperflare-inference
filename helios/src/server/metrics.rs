@@ -217,6 +217,9 @@ pub(super) struct Metrics {
     decode_weight_bytes: u64,
     pub engram: Option<std::sync::Arc<crate::engram::Stats>>,
     pub persistent_worker: Option<crate::execution::PersistentWorkerReader>,
+    #[cfg(feature = "runtime-core")]
+    pub async_transfers:
+        std::sync::OnceLock<Vec<std::sync::Arc<crate::async_transfer::AsyncTransferRuntime>>>,
     prefill_tokens: AtomicU64,
     generated_tokens: AtomicU64,
     accepted_drafts: AtomicU64,
@@ -990,6 +993,12 @@ impl Metrics {
         if let Some(worker) = self.persistent_worker_snapshot() {
             render_persistent_worker_metrics(&mut text, &worker);
         }
+        #[cfg(feature = "runtime-core")]
+        if let Some(channels) = self.async_transfers.get() {
+            if !channels.is_empty() {
+                render_async_transfer_metrics(&mut text, channels);
+            }
+        }
         text.push_str("# HELP flare_sampling_graph_launches_total Successful native submissions by captured sampler mode; includes consumption-only prefill.\n# TYPE flare_sampling_graph_launches_total counter\n");
         for (kind, count) in ["prefill", "decode", "resume", "speculative", "mixed"]
             .into_iter()
@@ -1515,6 +1524,62 @@ fn render_persistent_worker_metrics(
                 "flare_persistent_worker_counter{{worker=\"{label}\",index=\"{index}\"}} {value}"
             );
         }
+    }
+}
+
+#[cfg(feature = "runtime-core")]
+fn render_async_transfer_metrics(
+    text: &mut String,
+    channels: &[std::sync::Arc<crate::async_transfer::AsyncTransferRuntime>],
+) {
+    text.push_str(
+        "# HELP flare_async_transfer_device_pool_bytes Mapped device pool capacity in bytes.\n\
+         # TYPE flare_async_transfer_device_pool_bytes gauge\n\
+         # HELP flare_async_transfer_host_pool_bytes Mapped pinned host pool capacity in bytes.\n\
+         # TYPE flare_async_transfer_host_pool_bytes gauge\n\
+         # HELP flare_async_transfer_submitted_cmds_total Validated commands enqueued on the channel.\n\
+         # TYPE flare_async_transfer_submitted_cmds_total counter\n\
+         # HELP flare_async_transfer_completed_cmds_total Completed commands on the channel.\n\
+         # TYPE flare_async_transfer_completed_cmds_total counter\n\
+         # HELP flare_async_transfer_canceled_cmds_total Canceled commands on the channel.\n\
+         # TYPE flare_async_transfer_canceled_cmds_total counter\n\
+         # HELP flare_async_transfer_rejected_cmds_total Rejected commands on the channel.\n\
+         # TYPE flare_async_transfer_rejected_cmds_total counter\n\
+         # HELP flare_async_transfer_bytes_disk_to_host_total Total direct-IO bytes read from storage into host pool.\n\
+         # TYPE flare_async_transfer_bytes_disk_to_host_total counter\n\
+         # HELP flare_async_transfer_bytes_host_to_dev_total Total Copy Engine bytes copied from host pool into device pool.\n\
+         # TYPE flare_async_transfer_bytes_host_to_dev_total counter\n\
+         # HELP flare_async_transfer_bytes_disk_to_dev_total Total fused direct-IO plus Copy Engine bytes transferred to device pool.\n\
+         # TYPE flare_async_transfer_bytes_disk_to_dev_total counter\n\
+         # HELP flare_async_transfer_last_error Most recent non-zero async transfer error code (0 when error-free).\n\
+         # TYPE flare_async_transfer_last_error gauge\n",
+    );
+    for (rank, channel) in channels.iter().enumerate() {
+        let s = channel.snapshot();
+        let label = escape_prometheus_label(&s.name);
+        let _ = writeln!(
+            text,
+            "flare_async_transfer_device_pool_bytes{{channel=\"{label}\",rank=\"{rank}\"}} {}\n\
+             flare_async_transfer_host_pool_bytes{{channel=\"{label}\",rank=\"{rank}\"}} {}\n\
+             flare_async_transfer_submitted_cmds_total{{channel=\"{label}\",rank=\"{rank}\"}} {}\n\
+             flare_async_transfer_completed_cmds_total{{channel=\"{label}\",rank=\"{rank}\"}} {}\n\
+             flare_async_transfer_canceled_cmds_total{{channel=\"{label}\",rank=\"{rank}\"}} {}\n\
+             flare_async_transfer_rejected_cmds_total{{channel=\"{label}\",rank=\"{rank}\"}} {}\n\
+             flare_async_transfer_bytes_disk_to_host_total{{channel=\"{label}\",rank=\"{rank}\"}} {}\n\
+             flare_async_transfer_bytes_host_to_dev_total{{channel=\"{label}\",rank=\"{rank}\"}} {}\n\
+             flare_async_transfer_bytes_disk_to_dev_total{{channel=\"{label}\",rank=\"{rank}\"}} {}\n\
+             flare_async_transfer_last_error{{channel=\"{label}\",rank=\"{rank}\"}} {}",
+            s.device_pool_bytes,
+            s.host_pool_bytes,
+            s.submitted_cmds,
+            s.completed_cmds,
+            s.canceled_cmds,
+            s.rejected_cmds,
+            s.bytes_disk_to_host,
+            s.bytes_host_to_dev,
+            s.bytes_disk_to_dev,
+            s.last_error,
+        );
     }
 }
 
