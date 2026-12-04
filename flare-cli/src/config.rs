@@ -905,4 +905,60 @@ namespace = "publisher"
             Some(Path::new("/sub/cores"))
         );
     }
+
+    #[test]
+    fn pool_memory_configuration_and_flag_precedence() {
+        let args = ["flare", "run", "model.safetensors"];
+        let (_, empty) = configured("", &args, &[]);
+        assert_eq!(empty.pool_vram_memory, None);
+        assert_eq!(empty.pool_ram_memory, None);
+
+        let text = "[memory]\npool_vram = '12G'\npool_ram = '-16G'\n";
+        let (_, from_cfg) = configured(text, &args, &[]);
+        assert_eq!(
+            from_cfg.pool_vram_memory,
+            Some("12G".parse::<PoolMemoryLimit>().unwrap())
+        );
+        assert_eq!(
+            from_cfg.pool_ram_memory,
+            Some("-16G".parse::<PoolMemoryLimit>().unwrap())
+        );
+
+        let (_, overridden) = configured(
+            text,
+            &[
+                "flare",
+                "run",
+                "model.safetensors",
+                "--pool-vram-memory",
+                "0",
+                "--pool-ram-memory",
+                "0.5",
+            ],
+            &[],
+        );
+        assert_eq!(
+            overridden.pool_vram_memory,
+            Some("0".parse::<PoolMemoryLimit>().unwrap())
+        );
+        assert_eq!(
+            overridden.pool_ram_memory,
+            Some("0.5".parse::<PoolMemoryLimit>().unwrap())
+        );
+
+        let (_, blank) = configured("[memory]\npool_vram = ''\npool_ram = '  '\n", &args, &[]);
+        assert_eq!(blank.pool_vram_memory, None);
+        assert_eq!(blank.pool_ram_memory, None);
+
+        for invalid in ["-0.5", "-0", "1.1", "30", "NaN", "inf", "1e-1", "2P"] {
+            assert!(
+                Configuration::parse(&format!("[memory]\npool_vram = '{invalid}'")).is_err(),
+                "pool_vram={invalid}"
+            );
+            assert!(
+                Configuration::parse(&format!("[memory]\npool_ram = '{invalid}'")).is_err(),
+                "pool_ram={invalid}"
+            );
+        }
+    }
 }

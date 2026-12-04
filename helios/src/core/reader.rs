@@ -213,22 +213,6 @@ pub fn required_payloads(core: &VerifiedCore) -> Result<BTreeSet<Vec<u8>>> {
     for asset in &core.core().assets {
         add(asset.payload.as_ref())?;
     }
-    for rank in core.ranks() {
-        for initializer in &rank.initializers {
-            add(initializer.source.as_ref())?;
-        }
-        for module in &rank.modules {
-            for global in &module.globals {
-                add(global.contents.as_ref())?;
-            }
-        }
-        for table in &rank.external_extents {
-            add(table.directory.as_ref())?;
-            for segment in &table.segments {
-                add(Some(segment))?;
-            }
-        }
-    }
     if let Some(engram) = core
         .deployment()
         .and_then(|deployment| deployment.engram.as_ref())
@@ -253,14 +237,24 @@ pub fn required_payloads(core: &VerifiedCore) -> Result<BTreeSet<Vec<u8>>> {
         }
     }
     for rank in core.ranks() {
-        for resource in &rank.resources {
-            let slice = resource
-                .stored
-                .as_ref()
-                .ok_or_else(|| invalid("executable resource has no stored slice"))?;
+        rank.try_visit_payload_uses(|use_| -> Result<()> {
+            let slice = use_.slice().ok_or_else(|| {
+                invalid(match use_ {
+                    schema::RankPayloadUse::ExecutableResource(..) => {
+                        "executable resource has no stored slice"
+                    }
+                    schema::RankPayloadUse::Initializer(..)
+                    | schema::RankPayloadUse::ModuleGlobal(..)
+                    | schema::RankPayloadUse::ExternalExtentDirectory(..)
+                    | schema::RankPayloadUse::ExternalExtentSegment(..) => {
+                        "payload consumer has no source slice"
+                    }
+                })
+            })?;
             core.catalog().check_slice(slice)?;
             ids.insert(slice.payload_id.clone());
-        }
+            Ok(())
+        })?;
     }
     Ok(ids)
 }
