@@ -238,7 +238,8 @@ pub fn root(
         &endpoints.iter().map(|e| e.port).collect::<Vec<_>>(),
         args.roce_ring,
         args.roce_chain,
-        (args.roce_ring || args.roce_chain) && !args.roce_proxy,
+        crate::cluster::Shape::from_flags(args.roce_ring, args.roce_chain, args.roce_proxy)
+            .is_hairpin(),
         args.serving.roce_switch_only,
     )?;
     let relay = Relay::start(0, streams, topology.clone(), network, source.port)?;
@@ -397,7 +398,12 @@ pub fn peer(args: &mut Run, progress: &mut StartupProgress) -> Result<Received, 
     if args.roce_chain && !plan.topology.chain {
         return Err("rank zero did not select --roce-chain".into());
     }
-    let plan_proxy = (plan.topology.ring || plan.topology.chain) && !plan.topology.hairpin;
+    let plan_proxy = crate::cluster::Shape::from_flags(
+        plan.topology.ring,
+        plan.topology.chain,
+        !plan.topology.hairpin,
+    )
+    .relays();
     if args.roce_proxy && !plan_proxy {
         return Err("rank zero did not select --roce-proxy".into());
     }
