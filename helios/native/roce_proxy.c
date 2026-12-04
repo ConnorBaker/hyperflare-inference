@@ -1293,10 +1293,10 @@ static int post_op(roce_ctx_t* c, uint32_t seq, uint32_t nbytes) {
   int passes = c->ring != NULL ? 2 : 1;
   for (int pass = 0; pass < passes; pass++) {
     int want_relayed = (c->ring != NULL && pass == 0);
-    for (int p = 0; p < c->world; p++) {
-      if (p == c->rank) {
-        continue;
-      }
+    // Rotate destination order by rank so each step forms a 1:1 permutation across peers instead
+    // of synchronizing (world - 1):1 incast onto rank 0, 1, ...
+    for (int step = 1; step < c->world; step++) {
+      int p = (c->rank + step) % c->world;
       if (c->ring != NULL && (ring_relayed(c, p) != 0) != want_relayed) {
         continue;
       }
@@ -1434,8 +1434,9 @@ static inline uint32_t shard_start(const roce_ctx_t* c, uint32_t total, int j) {
 static int post_pipe_chunk(roce_ctx_t* c, uint32_t seq, int phase, uint32_t chunk, uint32_t total,
                            uint32_t chunk_packs) {
   const uint8_t* send = c->region + c->pipe_send_off;
-  for (int p = 0; p < c->world; p++) {
-    if (p == c->rank || (phase == 1 && c->relay && c->relay_via[p] >= 0)) {
+  for (int step = 1; step < c->world; step++) {
+    int p = (c->rank + step) % c->world;
+    if (phase == 1 && c->relay && c->relay_via[p] >= 0) {
       continue;
     }
     int shard = phase == 0 ? p : c->rank;
@@ -1552,10 +1553,8 @@ static uint32_t credit_phases(uint32_t prev, uint32_t kind) {
 static int post_credits(roce_ctx_t* c, uint32_t seq) {
   uint32_t value = seq;
   uint64_t credit_off = c->ctrl_off + 4ull * (CTRL_CREDIT + c->rank);
-  for (int p = 0; p < c->world; p++) {
-    if (p == c->rank) {
-      continue;
-    }
+  for (int step = 1; step < c->world; step++) {
+    int p = (c->rank + step) % c->world;
     if (ring_relayed(c, p)) {
       if (ring_post(c, p, c->region, 0, 0, credit_off, seq) != 0) {
         return -1;
@@ -1937,10 +1936,8 @@ static int run_varlen_op(roce_ctx_t* c, uint32_t seq, uint32_t nbytes, uint32_t 
       if (hi > total) {
         hi = total;
       }
-      for (int p = 0; p < c->world; p++) {
-        if (p == c->rank) {
-          continue;
-        }
+      for (int step = 1; step < c->world; step++) {
+        int p = (c->rank + step) % c->world;
         uint64_t flag_off =
             c->varlen_flag_off +
             ((((uint64_t)slot * c->world + c->rank) * ROCE_VARLEN_MAX_CHUNKS + posted) *
