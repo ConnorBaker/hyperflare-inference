@@ -1492,6 +1492,12 @@ impl NativeResources {
         if execution.async_transfers.is_empty() {
             return Ok(());
         }
+        if self.has_any_peer_copy_graphs() {
+            return Err(invalid(
+                "Execution.async_transfers cannot accompany graphs with Copy Engine peer-to-peer copy nodes; \
+                 in-graph demand waits cannot serialize behind CopyEngineGate without deadlocking the Copy Engine",
+            ));
+        }
         let mut remaining_host = planned_host_cap;
         for channel in &execution.async_transfers {
             let device_pool = self.allocation(&channel.device_pool)?;
@@ -1784,7 +1790,6 @@ impl NativeResources {
             self.context = null_mut();
             return false;
         }
-        self.async_transfers.clear();
         unsafe {
             let mut previous = null_mut();
             let had_previous = (self.driver.context_get)(&mut previous) == 0;
@@ -1814,6 +1819,9 @@ impl NativeResources {
             if let Some(worker) = &self.persistent_worker {
                 worker.invalidate_metrics();
             }
+            for channel in &self.async_transfers {
+                channel.invalidate_control();
+            }
             for (_, allocation) in std::mem::take(&mut self.allocations) {
                 if allocation.nbytes == 0 {
                     continue;
@@ -1840,6 +1848,7 @@ impl NativeResources {
             for (address, bytes) in self.host_mappings.drain(..).rev() {
                 (self.driver.unmap)(address, bytes);
             }
+            self.async_transfers.clear();
             self.persistent_worker = None;
             if had_previous && previous != self.context {
                 (self.driver.context_set)(previous);

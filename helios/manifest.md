@@ -177,11 +177,13 @@ Each `AsyncTransfer` entry declares:
   completion words.
 - `device_completions` (optional): 8-byte-aligned `Reference` inside a fixed
   `Memory::Device` allocation holding `completion_slots` 64-bit completion
-  words written in stream order by `cuStreamWriteValue64_v2` (when device
-  attribute `CU_DEVICE_ATTRIBUTE_CAN_USE_64_BIT_STREAM_MEM_OPS = 122` is
-  supported) after Copy Engine DMA completes.
+  words written in stream order on the channel's single Copy Engine stream by
+  `cuStreamWriteValue64_v2` (when device attribute
+  `CU_DEVICE_ATTRIBUTE_CAN_USE_64_BIT_STREAM_MEM_OPS = 122` is supported) after
+  Copy Engine DMA completes, with monotonic `fetch_max` host completion mirrors
+  so deferred DMA mirrors cannot regress reused completion slots.
 - `max_host_pool_bytes`: optional ceiling on the channel's pinned host pool
-  (`0` allows up to the runtime `--pool-ram-memory` budget).
+  (`0` disables the host pool).
 - `alignment`: power-of-two direct-I/O and offset alignment (`>= 4096`).
 
 Supported command opcodes are `DISK_TO_HOST` (`1`), `HOST_TO_DEV` (`2`),
@@ -190,13 +192,24 @@ Supported command opcodes are `DISK_TO_HOST` (`1`), `HOST_TO_DEV` (`2`),
 `CANCEL_EPOCH` (`4`). Priorities `DEMAND` (`0`), `PREFETCH` (`1`), and `WARM`
 (`2`) feed a preemptible host queue with bounded background I/O and DMA depth;
 `CANCEL_EPOCH` and `ControlHeader.active_epoch` drop queued non-demand commands
-from older epochs while preserving `DEMAND`. Helios starts prepared channels
-before launching `Execution.tuning_graphs` so startup tuning kernels can read
-`device_pool_bytes` and `host_pool_bytes` from `ControlHeader` and partition or
-pre-warm pools. Teardown drains serving streams, cancels queued background
-transfers, drains in-flight storage I/O and the Copy Engine stream within a
-bounded timeout, and retains pinned host memory and CUDA handles until process
-exit if drain is not confirmed.
+from older epochs while preserving `DEMAND`. Caller-supplied `signal_value`
+cookies occupy the lower 63 bits (`(signal_value & (1 << 63)) == 0`); bit 63
+(`COMPLETION_ERROR_BIT`) is reserved for fault sentinels
+(`COMPLETION_ERROR_BIT | error_code`) emitted on `IoFailure` or `CudaFailure`
+instead of the requested success value. Helios waits for each channel worker to
+bind its CUDA context, create its event pool, and publish
+`ControlHeader.worker_state = Running` before launching
+`Execution.tuning_graphs` so startup tuning kernels read populated
+`device_pool_bytes` and `host_pool_bytes` from `ControlHeader` and observe a
+live channel. Cores that combine `Execution.async_transfers` with graphs
+containing Copy Engine `Memory::Peer` copy nodes are rejected at load time,
+because in-graph demand waits cannot serialize behind `CopyEngineGate` without
+deadlocking the Copy Engine. Teardown drains serving streams, cancels queued
+background transfers, drains in-flight storage I/O (bounded by a kernel timespec
+on `io_uring`) and the Copy Engine stream within a bounded timeout, invalidates
+mapped-host control telemetry before unmapping allocations, and retains pinned
+host memory, storage handles, and CUDA handles until process exit if drain is
+not confirmed.
 
 Helios implements no model-specific routing, eviction, prefetch policy, or
 cache directory layout inside `AsyncTransfer`; captured graphs own all slot

@@ -129,6 +129,28 @@ fn validate_persistent_worker_topology(
     Ok(())
 }
 
+/// Reject cores that combine `Execution.async_transfers` with graphs containing Copy Engine
+/// peer-to-peer copy nodes (`Memory::Peer`). Captured in-graph demand waits cannot yield to
+/// `CopyEngineGate` without circular deadlock, and ungated concurrent Copy Engine H2D transfers
+/// trigger PCIe TP>=2 Copy Engine deadlock.
+fn validate_async_transfer_peer_copy_compatibility(
+    has_peer_copy_graphs: bool,
+    cores: &[Core],
+) -> Result<()> {
+    let has_async_transfers = cores.iter().any(|core| {
+        core.execution
+            .as_ref()
+            .is_some_and(|execution| !execution.async_transfers.is_empty())
+    });
+    if has_peer_copy_graphs && has_async_transfers {
+        return Err(invalid(
+            "Execution.async_transfers cannot accompany graphs with Copy Engine peer-to-peer copy nodes; \
+             in-graph demand waits cannot serialize behind CopyEngineGate without deadlocking the Copy Engine",
+        ));
+    }
+    Ok(())
+}
+
 /// The cluster an authorized core's ranks form: (world, export id), or None
 /// when every rank runs on one host.
 pub fn core_cluster(core: &AuthorizedCore) -> Option<(usize, String)> {
@@ -212,10 +234,20 @@ pub fn rank_ranges(
     archive.rank_ranges(index, rank)
 }
 
-/// Startup agreement between ranks: register and approve pool memory before choosing the
-/// smallest cache capacity every host can back.
+/// Startup agreement between ranks: register and approve pool memory, agree on any
+/// runtime-sized `DEVICE_POOL` byte budgets, and choose the smallest cache capacity every host
+/// can back.
 pub trait CacheAgreement {
     fn caches(&mut self, local: (u64, u64)) -> Result<(u64, u64)>;
+
+    /// Agree across cluster ranks on the physical byte size of each runtime-sized `DEVICE_POOL`
+    /// allocation, taking the elementwise minimum before mapping.
+    ///
+    /// Single-host callers inherit this default because `allocate_caches` has already computed
+    /// the minimum across all local ranks.
+    fn device_pools(&mut self, local: &[u64]) -> Result<Vec<u64>> {
+        Ok(local.to_vec())
+    }
 
     fn pool(
         &mut self,
@@ -841,10 +873,12 @@ impl NativeModel {
             model.parallel(&cores, &files, |rank, core, files| {
                 rank.prepare_graphs(files, core, &phase)
             })?;
-            model.copy_gate = model
+            let has_peer_copy_graphs = model
                 .ranks
                 .iter()
-                .any(NativeResources::has_any_peer_copy_graphs)
+                .any(NativeResources::has_any_peer_copy_graphs);
+            validate_async_transfer_peer_copy_compatibility(has_peer_copy_graphs, &cores)?;
+            model.copy_gate = has_peer_copy_graphs
                 .then(|| std::sync::Arc::new(crate::offload::CopyEngineGate::new()));
             phase.finish(format!("concurrency {active}"));
             if !engram.is_empty() {
@@ -1477,6 +1511,45 @@ mod tests {
             validate_peer_memory(owner_only, &peers).unwrap();
             assert_eq!(actual_peer_readers(owner_only, &peers)[0][&address], [0]);
         }
+    }
+
+    #[test]
+    fn async_transfers_reject_peer_copy_graphs_at_load_time() {
+        let make_core = |with_xfer: bool| {
+            let mut core = protobuf::decode(wire::BundleIndex {
+                architecture: vec![12, 0],
+                context: Some(Default::default()),
+                ..Default::default()
+            })
+            .unwrap();
+            if with_xfer {
+                core.execution = Some(wire::Execution {
+                    async_transfers: vec![wire::AsyncTransfer {
+                        name: "experts".into(),
+                        device_pool: "pool".into(),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                });
+            }
+            core
+        };
+
+        // Peer-copy graphs + async_transfers must fail fast.
+        let err = validate_async_transfer_peer_copy_compatibility(
+            true,
+            &[make_core(false), make_core(true)],
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("CopyEngineGate"),
+            "unexpected error: {err}"
+        );
+
+        // Non-peer-copy graphs (single-GPU, NVLink SM P2P, or RoCE) + async_transfers succeed.
+        validate_async_transfer_peer_copy_compatibility(false, &[make_core(true)]).unwrap();
+        // Peer-copy graphs without async_transfers succeed.
+        validate_async_transfer_peer_copy_compatibility(true, &[make_core(false)]).unwrap();
     }
 }
 

@@ -131,6 +131,11 @@ pub mod linux_uring {
             self.queued_sqes += 1;
             Ok(())
         }
+
+        #[cfg(test)]
+        pub(super) fn insert_synthetic_inflight_for_test(&mut self, op_id: OpId, nbytes: u64) {
+            self.expected.insert(op_id, nbytes);
+        }
     }
 
     impl IoBackend for IoUringBackend {
@@ -201,10 +206,33 @@ pub mod linux_uring {
                 if self.expected.is_empty() {
                     break;
                 }
-                if Instant::now() >= deadline {
+                let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                    return false;
+                };
+                if remaining.is_zero() {
                     return false;
                 }
-                let _ = self.ring.submit_and_wait(1);
+                let ts = types::Timespec::from(remaining);
+                let args = types::SubmitArgs::new().timespec(&ts);
+                match self.ring.submitter().submit_with_args(1, &args) {
+                    Ok(_) => {}
+                    Err(err) if err.raw_os_error() == Some(libc::ETIME) => {
+                        let _ = self.poll_completions(out);
+                        return self.expected.is_empty();
+                    }
+                    Err(err) if err.raw_os_error() == Some(libc::EINTR) => continue,
+                    Err(_) => {
+                        let _ = self.ring.submit();
+                        let _ = self.poll_completions(out);
+                        if self.expected.is_empty() {
+                            break;
+                        }
+                        let Some(left) = deadline.checked_duration_since(Instant::now()) else {
+                            return false;
+                        };
+                        std::thread::sleep(Duration::from_millis(1).min(left));
+                    }
+                }
             }
             true
         }
@@ -288,5 +316,64 @@ pub fn from_direct_files(files: Vec<File>) -> io::Result<Box<dyn IoBackend>> {
     #[cfg(not(target_os = "linux"))]
     {
         Ok(Box::new(PreadBackend::new(files)))
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::{IoBackend, IoCompletion, linux_uring::IoUringBackend};
+    use std::{
+        fs::File,
+        os::fd::FromRawFd,
+        time::{Duration, Instant},
+    };
+
+    #[test]
+    fn uring_cancel_and_drain_bounds_wait_with_timespec() {
+        let mut pipe_fds = [0i32; 2];
+        assert_eq!(unsafe { libc::pipe(pipe_fds.as_mut_ptr()) }, 0);
+        let read_end = unsafe { File::from_raw_fd(pipe_fds[0]) };
+        let write_end = unsafe { File::from_raw_fd(pipe_fds[1]) };
+
+        let mut pipe_backend = IoUringBackend::new(vec![read_end]).expect("create pipe io_uring");
+        let mut buf = [0u8; 64];
+        unsafe {
+            pipe_backend
+                .submit_read(7, 0, 0, buf.as_mut_ptr(), 64)
+                .expect("submit pipe read");
+        }
+        pipe_backend.flush().expect("flush pipe read");
+        let mut out: Vec<IoCompletion> = Vec::new();
+        let start = Instant::now();
+        // Cancelable pipe read must drain promptly and return true.
+        assert!(pipe_backend.cancel_and_drain(Duration::from_secs(1), &mut out));
+        assert!(start.elapsed() < Duration::from_secs(1));
+        assert_eq!(pipe_backend.in_flight(), 0);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].op_id, 7);
+        assert!(!out[0].ok);
+        drop(write_end);
+
+        // Verify timeout expiry via submit_with_args + Timespec when an expected op never
+        // completes (AsyncCancel emits -ENOENT with user_data 0, then wait hits ETIME).
+        let mut uncompletable_fds = [0i32; 2];
+        assert_eq!(unsafe { libc::pipe(uncompletable_fds.as_mut_ptr()) }, 0);
+        let r2 = unsafe { File::from_raw_fd(uncompletable_fds[0]) };
+        let w2 = unsafe { File::from_raw_fd(uncompletable_fds[1]) };
+        let mut stuck = IoUringBackend::new(vec![r2]).expect("create second io_uring");
+        stuck.insert_synthetic_inflight_for_test(99, 64);
+        out.clear();
+        let timeout = Duration::from_millis(50);
+        let t0 = Instant::now();
+        let drained = stuck.cancel_and_drain(timeout, &mut out);
+        let elapsed = t0.elapsed();
+        assert!(!drained, "uncompleted op must return false on drain timeout");
+        assert!(
+            elapsed >= Duration::from_millis(35) && elapsed < Duration::from_secs(1),
+            "cancel_and_drain elapsed {:?} outside bounded timeout window",
+            elapsed
+        );
+        assert_eq!(stuck.in_flight(), 1);
+        drop(w2);
     }
 }
