@@ -1345,6 +1345,7 @@ fn estimated_export_fds(
 ) -> (usize, usize, usize) {
     let mut distinct_cached = BTreeSet::new();
     let mut uncached_groups = 0usize;
+    let mut external_extent_cached_leases = 0usize;
     for rank in ranks {
         if let Some(sources) = &rank.weight_payload {
             for group in sources
@@ -1366,6 +1367,17 @@ fn estimated_export_fds(
                 }
             }
         }
+        rank.visit_source_paths(|source| match source {
+            super::RankSourcePath::PayloadPart { .. } => {}
+            super::RankSourcePath::ExternalExtentDirectory { .. }
+            | super::RankSourcePath::ExternalExtentSegment { .. } => {
+                if has_cache {
+                    external_extent_cached_leases += 1;
+                } else {
+                    uncached_groups += 1;
+                }
+            }
+        });
     }
     let mut engram_cached_leases = 0usize;
     let mut engram_planes = 0usize;
@@ -1409,7 +1421,7 @@ fn estimated_export_fds(
     } else {
         0
     };
-    let cached_leases = distinct_cached.len() + engram_cached_leases;
+    let cached_leases = distinct_cached.len() + engram_cached_leases + external_extent_cached_leases;
     // Each deduplicated cache lease holds 2 FDs (data + flock); each uncached payload and
     // rank staging file holds 1 FD, plus parallel Engram assembly I/O and runtime headroom.
     let required = cached_leases * 2
@@ -2181,39 +2193,47 @@ fn rank_plan(
             attributes: function.attributes.clone(),
         })
         .collect();
+    let resolve_extent_file = |path: &Path,
+                               leases: &mut LeaseMap|
+     -> Result<(
+        helios_core::core::PayloadId,
+        u64,
+        helios_core::core::container::Slice,
+    )> {
+        let nbytes = fs::metadata(path)?.len();
+        if nbytes == 0 {
+            return Err(invalid(format!(
+                "external extent file {} is empty",
+                path.display()
+            )));
+        }
+        let pinned = payload_export::pin_file(path, nbytes)?;
+        let id = pinned.digest()?;
+        if let Some(root) = cache
+            && let Some(object) = lease_payload(root, leases, id)?
+            && object.length() == nbytes
+        {
+            return Ok((id, nbytes, object.slice().clone()));
+        }
+        Ok((id, nbytes, pinned))
+    };
     let mut external_extents = Vec::with_capacity(rank.external_extents.len());
     for ext in &rank.external_extents {
         let safe_ch = safe_group(&ext.channel)?;
-        let dir_nbytes = fs::metadata(&ext.directory)?.len();
-        let dir_id = stream_pieces(
-            &[FileSource {
-                path: ext.directory.clone(),
-                offset: 0,
-                nbytes: dir_nbytes,
-            }],
-            None,
-        )?;
+        let (dir_id, dir_nbytes, dir_source) = resolve_extent_file(&ext.directory, leases)?;
         let dir_relative = format!(
             "deployments/{deployment_id}/rank-{rank_index}/extents-{safe_ch}-dir.safetensors"
         );
         payloads.push(payload_export::PublishPayload {
             role: pwire::PayloadRole::Weights,
             relative: dir_relative,
-            source: payload_export::pin_file(&ext.directory, dir_nbytes)?,
+            source: dir_source,
             id: dir_id,
             tensor: None,
         });
         let mut segment_uses = Vec::with_capacity(ext.segments.len());
         for (seg_idx, seg_path) in ext.segments.iter().enumerate() {
-            let seg_nbytes = fs::metadata(seg_path)?.len();
-            let seg_id = stream_pieces(
-                &[FileSource {
-                    path: seg_path.clone(),
-                    offset: 0,
-                    nbytes: seg_nbytes,
-                }],
-                None,
-            )?;
+            let (seg_id, seg_nbytes, seg_source) = resolve_extent_file(seg_path, leases)?;
             let seg_relative = if canonical {
                 format!("weights/extents-{safe_ch}-seg-{seg_idx}.safetensors")
             } else {
@@ -2224,7 +2244,7 @@ fn rank_plan(
             payloads.push(payload_export::PublishPayload {
                 role: pwire::PayloadRole::Weights,
                 relative: seg_relative,
-                source: payload_export::pin_file(seg_path, seg_nbytes)?,
+                source: seg_source,
                 id: seg_id,
                 tensor: None,
             });
@@ -6153,6 +6173,119 @@ mod payload_export_tests {
         let mut actual_tuned = vec![0u8; 32];
         tuned_slice.read_at(0, &mut actual_tuned).unwrap();
         assert_eq!(actual_tuned, tuned_bytes);
+    }
+
+    #[test]
+    fn external_extents_fd_preflight_cache_dedup_and_weight_reuse_open_source() -> Result<()> {
+        use helios_core::core::{PayloadId, cache::Root};
+
+        let directory = tempfile::tempdir()?;
+        let root = Root::open(directory.path().join("cache"))?;
+        let stages = directory.path().join("stages");
+        fs::create_dir_all(&stages)?;
+
+        let dir_path = stages.join("experts.dir");
+        let seg0_path = stages.join("experts-0.seg");
+        let seg1_path = stages.join("experts-1.seg");
+        let mut dir_bytes = Vec::with_capacity(48);
+        for seg_idx in 0u32..2 {
+            dir_bytes.extend_from_slice(&seg_idx.to_le_bytes());
+            dir_bytes.extend_from_slice(&0u32.to_le_bytes());
+            dir_bytes.extend_from_slice(&0u64.to_le_bytes());
+            dir_bytes.extend_from_slice(&4096u64.to_le_bytes());
+        }
+        let seg0_bytes = vec![0xA1u8; 4096];
+        let seg1_bytes = vec![0xB2u8; 4096];
+        fs::write(&dir_path, &dir_bytes)?;
+        fs::write(&seg0_path, &seg0_bytes)?;
+        fs::write(&seg1_path, &seg1_bytes)?;
+        let dir_id = PayloadId::of(&dir_bytes);
+        let seg0_id = PayloadId::of(&seg0_bytes);
+        let seg1_id = PayloadId::of(&seg1_bytes);
+
+        let bare = staged_rank(&stages);
+        let mut with_extents = staged_rank(&stages);
+        with_extents.external_extents = vec![super::super::ExternalExtentInput {
+            channel: "experts".into(),
+            directory: dir_path.clone(),
+            segments: vec![seg0_path.clone(), seg1_path.clone()],
+        }];
+
+        // 1. FD preflight accounts for directory + 2 segments (3 cached leases or 3 pinned FDs).
+        let (bare_req_cached, bare_leases_cached, bare_uncached_cached) =
+            estimated_export_fds(std::slice::from_ref(&bare), 0, true);
+        let (ext_req_cached, ext_leases_cached, ext_uncached_cached) =
+            estimated_export_fds(std::slice::from_ref(&with_extents), 0, true);
+        assert_eq!(ext_leases_cached, bare_leases_cached + 3);
+        assert_eq!(ext_uncached_cached, bare_uncached_cached);
+        assert_eq!(ext_req_cached, bare_req_cached + 6);
+
+        let (bare_req_uncached, bare_leases_uncached, bare_uncached_uncached) =
+            estimated_export_fds(std::slice::from_ref(&bare), 0, false);
+        let (ext_req_uncached, ext_leases_uncached, ext_uncached_uncached) =
+            estimated_export_fds(std::slice::from_ref(&with_extents), 0, false);
+        assert_eq!(ext_leases_uncached, bare_leases_uncached);
+        assert_eq!(ext_uncached_uncached, bare_uncached_uncached + 3);
+        assert_eq!(ext_req_uncached, bare_req_uncached + 3);
+
+        // 2. Publish a core whose only Weights payloads are external_extents (allocations use InitialState).
+        publish_payload(
+            Path::new(""),
+            std::slice::from_ref(&with_extents),
+            vec![],
+            None,
+            &publisher(),
+            Some(root.path().to_path_buf()),
+            false,
+            "directory",
+        )?;
+
+        // 3. Re-planning against the populated cache deduplicates external_extents via cache leases.
+        let replan_staging = directory.path().join("replan-stage");
+        fs::create_dir_all(&replan_staging)?;
+        let mut leases = LeaseMap::new();
+        let plan = rank_plan(
+            &with_extents,
+            0,
+            1,
+            &[],
+            &replan_staging,
+            "sm120-tp1",
+            Some(&root),
+            &mut leases,
+        )?;
+        assert!(leases.contains_key(&dir_id));
+        assert!(leases.contains_key(&seg0_id));
+        assert!(leases.contains_key(&seg1_id));
+        for id in [dir_id, seg0_id, seg1_id] {
+            let payload = plan
+                .payloads
+                .iter()
+                .find(|payload| payload.id == id)
+                .expect("external extent payload in rank plan");
+            // Cached payload slice starts past the 4 KiB safetensors header, not at raw offset 0.
+            assert_eq!(payload.source.offset(), helios_core::core::container::ALIGNMENT);
+        }
+
+        // 4. `--reuse-weights` `open_source` recognizes external_extents weight payloads and fails if one is missing.
+        let signer = publisher();
+        let profiles = serde_json::json!([{
+            "namespace": signer.namespace,
+            "name": "fixture",
+            "public_key": signer.public_key(),
+            "development": false
+        }])
+        .to_string();
+        assert!(super::super::weight_reuse::open_source(root.path(), "model", &profiles).is_ok());
+
+        let seg1_blob = root.path().join("blobs").join(format!("{seg1_id}.safetensors"));
+        fs::remove_file(&seg1_blob)?;
+        let err = super::super::weight_reuse::open_source(root.path(), "model", &profiles)
+            .err()
+            .expect("missing cached external_extents blob must fail open_source")
+            .to_string();
+        assert!(err.contains("missing cached payload"), "{err}");
+        Ok(())
     }
 }
 

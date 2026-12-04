@@ -19,6 +19,133 @@ pub mod wire {
     include!(concat!(env!("OUT_DIR"), "/flare.core.rs"));
 }
 
+/// One payload reference inside a [`wire::RankBody`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum RankPayloadUse<'a> {
+    Initializer(&'a wire::Initializer, Option<&'a wire::PayloadUse>),
+    ModuleGlobal(&'a wire::ModuleGlobal, Option<&'a wire::PayloadUse>),
+    ExternalExtentDirectory(&'a wire::ExternalExtentTable, Option<&'a wire::PayloadUse>),
+    ExternalExtentSegment(&'a wire::ExternalExtentTable, &'a wire::PayloadUse),
+    ExecutableResource(&'a wire::ExecutableResource, Option<&'a wire::PayloadSlice>),
+}
+
+impl<'a> RankPayloadUse<'a> {
+    /// Returns the typed `PayloadUse` for non-executable rank payload references.
+    pub fn payload_use(self) -> Option<&'a wire::PayloadUse> {
+        match self {
+            Self::Initializer(_, use_)
+            | Self::ModuleGlobal(_, use_)
+            | Self::ExternalExtentDirectory(_, use_) => use_,
+            Self::ExternalExtentSegment(_, use_) => Some(use_),
+            Self::ExecutableResource(..) => None,
+        }
+    }
+
+    /// Returns the underlying `PayloadSlice` for any rank payload reference.
+    pub fn slice(self) -> Option<&'a wire::PayloadSlice> {
+        match self {
+            Self::Initializer(_, use_)
+            | Self::ModuleGlobal(_, use_)
+            | Self::ExternalExtentDirectory(_, use_) => {
+                use_.and_then(|value| value.slice.as_ref())
+            }
+            Self::ExternalExtentSegment(_, use_) => use_.slice.as_ref(),
+            Self::ExecutableResource(_, slice) => slice,
+        }
+    }
+}
+
+impl wire::RankBody {
+    /// Visits every payload-bearing field of a rank body in deterministic order.
+    pub fn visit_payload_uses(&self, mut visit: impl FnMut(RankPayloadUse<'_>)) {
+        let _ = self.try_visit_payload_uses::<std::convert::Infallible>(|use_| {
+            visit(use_);
+            Ok(())
+        });
+    }
+
+    /// Fallibly visits every payload-bearing field of a rank body in deterministic order.
+    ///
+    /// Destructuring every field of `RankBody` and its payload-bearing records without `..`
+    /// ensures new fields in `core.proto` fail compilation until classified here.
+    pub fn try_visit_payload_uses<E>(
+        &self,
+        mut visit: impl FnMut(RankPayloadUse<'_>) -> std::result::Result<(), E>,
+    ) -> std::result::Result<(), E> {
+        let Self {
+            rank: _,
+            deployment_id: _,
+            context: _,
+            reservations: _,
+            allocations: _,
+            initializers,
+            payloads: _,
+            resources,
+            modules,
+            functions: _,
+            graphs: _,
+            events: _,
+            peers: _,
+            execution: _,
+            roce: _,
+            prepared_weights: _,
+            compressed_prepared_weights: _,
+            external_extents,
+        } = self;
+
+        for initializer in initializers {
+            let wire::Initializer {
+                allocation: _,
+                destination_offset: _,
+                source,
+            } = initializer;
+            visit(RankPayloadUse::Initializer(initializer, source.as_ref()))?;
+        }
+        for module in modules {
+            let wire::Module {
+                name: _,
+                cubin: _,
+                globals,
+            } = module;
+            for global in globals {
+                let wire::ModuleGlobal {
+                    symbol: _,
+                    nbytes: _,
+                    contents,
+                    relocations: _,
+                } = global;
+                visit(RankPayloadUse::ModuleGlobal(global, contents.as_ref()))?;
+            }
+        }
+        for table in external_extents {
+            let wire::ExternalExtentTable {
+                channel: _,
+                segments,
+                directory,
+            } = table;
+            visit(RankPayloadUse::ExternalExtentDirectory(
+                table,
+                directory.as_ref(),
+            ))?;
+            for segment in segments {
+                visit(RankPayloadUse::ExternalExtentSegment(table, segment))?;
+            }
+        }
+        for resource in resources {
+            let wire::ExecutableResource {
+                resource_id: _,
+                kind: _,
+                stored,
+                decoded_nbytes: _,
+                chunk_nbytes: _,
+                chunk_sha256: _,
+            } = resource;
+            visit(RankPayloadUse::ExecutableResource(resource, stored.as_ref()))?;
+        }
+        Ok(())
+    }
+}
+
 /// Envelope and body format version this build understands.
 pub const FORMAT_VERSION: u32 = 2;
 /// Bound on one serialized signed body, matching the metadata tensor limit.
@@ -745,7 +872,8 @@ fn validate_external_extents(body: &wire::RankBody, catalog: &Catalog) -> Result
             .directory
             .as_ref()
             .ok_or_else(|| invalid("external extent table lacks a directory payload"))?;
-        let dir_bytes = catalog.check_use(directory, &roles)?;
+        catalog.check_use(directory, &roles)?;
+        let dir_bytes = directory.slice.as_ref().map_or(0, |slice| slice.nbytes);
         if dir_bytes % (crate::async_transfer::EXTENT_ENTRY_BYTES as u64) != 0 {
             return Err(invalid(
                 "external extent directory length is not a multiple of entry size",
@@ -1978,5 +2106,172 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(error.contains("relocation is outside its module global"), "{error}");
+    }
+
+    #[test]
+    fn visit_payload_uses_covers_all_rank_payload_categories() {
+        let (mut rank, _) = module_rank();
+        let init_id = vec![0x11; 32];
+        let dir_id = vec![0x22; 32];
+        let seg0_id = vec![0x33; 32];
+        let seg1_id = vec![0x44; 32];
+        rank.initializers.push(wire::Initializer {
+            allocation: "weights".into(),
+            destination_offset: 0,
+            source: Some(wire::PayloadUse {
+                slice: Some(wire::PayloadSlice {
+                    payload_id: init_id.clone(),
+                    offset: 0,
+                    nbytes: 16,
+                }),
+                role: wire::PayloadRole::Weights as i32,
+            }),
+        });
+        rank.external_extents.push(wire::ExternalExtentTable {
+            channel: "experts".into(),
+            directory: Some(wire::PayloadUse {
+                slice: Some(wire::PayloadSlice {
+                    payload_id: dir_id.clone(),
+                    offset: 0,
+                    nbytes: 24,
+                }),
+                role: wire::PayloadRole::Weights as i32,
+            }),
+            segments: vec![
+                wire::PayloadUse {
+                    slice: Some(wire::PayloadSlice {
+                        payload_id: seg0_id.clone(),
+                        offset: 0,
+                        nbytes: 4096,
+                    }),
+                    role: wire::PayloadRole::Weights as i32,
+                },
+                wire::PayloadUse {
+                    slice: Some(wire::PayloadSlice {
+                        payload_id: seg1_id.clone(),
+                        offset: 0,
+                        nbytes: 8192,
+                    }),
+                    role: wire::PayloadRole::InitialState as i32,
+                },
+            ],
+        });
+
+        let mut visited = Vec::new();
+        rank.visit_payload_uses(|use_| {
+            let tag = match use_ {
+                RankPayloadUse::Initializer(..) => "init",
+                RankPayloadUse::ModuleGlobal(..) => "global",
+                RankPayloadUse::ExternalExtentDirectory(..) => "ext_dir",
+                RankPayloadUse::ExternalExtentSegment(..) => "ext_seg",
+                RankPayloadUse::ExecutableResource(..) => "exec",
+            };
+            visited.push((tag, use_.slice().unwrap().payload_id.clone()));
+        });
+        let existing_init = rank.initializers[0]
+            .source
+            .as_ref()
+            .unwrap()
+            .slice
+            .as_ref()
+            .unwrap()
+            .payload_id
+            .clone();
+        let existing_globals: Vec<_> = rank
+            .modules
+            .iter()
+            .flat_map(|module| module.globals.iter())
+            .map(|global| {
+                (
+                    "global",
+                    global
+                        .contents
+                        .as_ref()
+                        .unwrap()
+                        .slice
+                        .as_ref()
+                        .unwrap()
+                        .payload_id
+                        .clone(),
+                )
+            })
+            .collect();
+        let mut expected = vec![("init", existing_init), ("init", init_id)];
+        expected.extend(existing_globals);
+        expected.extend([
+            ("ext_dir", dir_id),
+            ("ext_seg", seg0_id),
+            ("ext_seg", seg1_id),
+            (
+                "exec",
+                rank.resources[0].stored.as_ref().unwrap().payload_id.clone(),
+            ),
+            (
+                "exec",
+                rank.resources[1].stored.as_ref().unwrap().payload_id.clone(),
+            ),
+        ]);
+        assert_eq!(visited, expected);
+    }
+
+    #[test]
+    fn validate_external_extents_checks_directory_slice_length() {
+        let (mut rank, mut catalog) = module_rank();
+        // Whole payload is 30 bytes (not a multiple of 24), while the directory slice is 24 bytes.
+        let combined_id = vec![0x55; 32];
+        let seg_id = vec![0x66; 32];
+        catalog
+            .insert_all(&[
+                wire::PayloadDescriptor {
+                    id: combined_id.clone(),
+                    nbytes: 30,
+                },
+                wire::PayloadDescriptor {
+                    id: seg_id.clone(),
+                    nbytes: 4096,
+                },
+            ])
+            .unwrap();
+        rank.external_extents.push(wire::ExternalExtentTable {
+            channel: "experts".into(),
+            directory: Some(wire::PayloadUse {
+                slice: Some(wire::PayloadSlice {
+                    payload_id: combined_id.clone(),
+                    offset: 4,
+                    nbytes: 24,
+                }),
+                role: wire::PayloadRole::InitialState as i32,
+            }),
+            segments: vec![wire::PayloadUse {
+                slice: Some(wire::PayloadSlice {
+                    payload_id: seg_id,
+                    offset: 0,
+                    nbytes: 4096,
+                }),
+                role: wire::PayloadRole::Weights as i32,
+            }],
+        });
+        validate_rank(&rank, 1, &mut catalog.clone(), &mut BTreeSet::new()).unwrap();
+
+        // Whole payload is 48 bytes (multiple of 24), while the directory slice is 12 bytes (invalid).
+        let bad_id = vec![0x77; 32];
+        catalog
+            .insert(&wire::PayloadDescriptor {
+                id: bad_id.clone(),
+                nbytes: 48,
+            })
+            .unwrap();
+        rank.external_extents[0].directory = Some(wire::PayloadUse {
+            slice: Some(wire::PayloadSlice {
+                payload_id: bad_id,
+                offset: 0,
+                nbytes: 12,
+            }),
+            role: wire::PayloadRole::InitialState as i32,
+        });
+        let err = validate_rank(&rank, 1, &mut catalog, &mut BTreeSet::new())
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("multiple of entry size"), "{err}");
     }
 }

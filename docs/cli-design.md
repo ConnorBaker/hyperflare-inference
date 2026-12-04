@@ -1365,7 +1365,7 @@ file or an invalid runtime setting is an error. Help does not read the file.
 
 Native `flare run` applies `[server] host`, `port`, `api_key`, `advertise`, `thinking_token_budget`,
 and `scheduler_checkpoint_extra_work_fraction`,
-`[memory] reserve`, `[defaults] max_concurrency`, `[models.<name>] max_concurrency`, all `[prefix_cache]`
+`[memory] reserve`, `pool_vram`, and `pool_ram`, `[defaults] max_concurrency`, `[models.<name>] max_concurrency`, all `[prefix_cache]`
 settings, and `[paths] prefix_cache`. Prepared-model acquisition and cache commands
 use `[paths] core_cache`. Flags override these defaults, including explicit
 zero limits and values equal to the built-in defaults. An empty `--api-key-file`
@@ -1409,6 +1409,8 @@ max_concurrency = 4
 
 [memory]
 reserve = "0"                     # GPU memory left for processes started later.
+# pool_vram = ""                  # Per-GPU ceiling for Capacity::DEVICE_POOL allocations (0, 12G, -8G, 0.25).
+# pool_ram = ""                   # Per-rank ceiling for pinned AsyncTransfer host pools (0, 32G, -16G, 0.5).
 
 [prefix_cache]
 memory = ""                      # Warm checkpoints and CPU inputs; empty or 0: no warm tier. Intake is additional.

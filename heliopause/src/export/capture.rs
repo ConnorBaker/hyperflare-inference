@@ -2899,6 +2899,91 @@ fn file_source(path: PathBuf) -> ExportResult<FileSource> {
     })
 }
 
+fn validate_external_extents(
+    execution: &wire::Execution,
+    external_extents: &[super::ExternalExtentInput],
+) -> ExportResult<()> {
+    let container_align = helios_core::core::container::ALIGNMENT;
+    let min_align = u64::from(helios_core::async_transfer::MIN_ALIGNMENT);
+    let mut seen_channels = BTreeSet::new();
+    for ext in external_extents {
+        if !seen_channels.insert(ext.channel.clone()) {
+            return Err(invalid(format!(
+                "duplicate external_extents table for channel {:?}",
+                ext.channel
+            )));
+        }
+        let channel = execution
+            .async_transfers
+            .iter()
+            .find(|ch| ch.name == ext.channel)
+            .ok_or_else(|| {
+                invalid(format!(
+                    "external_extents references unknown async transfer channel {:?}",
+                    ext.channel
+                ))
+            })?;
+        if ext.segments.is_empty() {
+            return Err(invalid(format!(
+                "external_extents channel {:?} requires at least one segment",
+                ext.channel
+            )));
+        }
+        let align = u64::from(channel.alignment);
+        if align < min_align || !align.is_power_of_two() {
+            return Err(invalid(format!(
+                "external_extents channel {:?} alignment {align} must be a power of two >= {min_align}",
+                ext.channel
+            )));
+        }
+        if align > container_align {
+            return Err(invalid(format!(
+                "external_extents channel {:?} alignment {align} exceeds core container alignment {container_align}",
+                ext.channel
+            )));
+        }
+        let dir_bytes = fs::read(&ext.directory).map_err(|e| {
+            invalid(format!(
+                "read external extent directory {}: {e}",
+                ext.directory.display()
+            ))
+        })?;
+        if dir_bytes.is_empty() {
+            return Err(invalid(format!(
+                "external_extents channel {:?} directory {} is empty",
+                ext.channel,
+                ext.directory.display()
+            )));
+        }
+        let mut resolved_segments = Vec::with_capacity(ext.segments.len());
+        for (seg_idx, seg_path) in ext.segments.iter().enumerate() {
+            let meta = fs::metadata(seg_path).map_err(|e| {
+                invalid(format!(
+                    "stat external extent segment {}: {e}",
+                    seg_path.display()
+                ))
+            })?;
+            let len = meta.len();
+            if len == 0 || len % align != 0 {
+                return Err(invalid(format!(
+                    "external extent segment {} length {len} must be a positive multiple of {align}",
+                    seg_path.display()
+                )));
+            }
+            // Payload containers guarantee `container::ALIGNMENT` (4 KiB) base alignment;
+            // validating at `container_align` exercises the real nonzero container offset.
+            resolved_segments.push((seg_idx as u32, container_align, len));
+        }
+        helios_core::async_transfer::decode_extent_directory(
+            &dir_bytes,
+            &resolved_segments,
+            channel.alignment,
+        )
+        .map_err(invalid)?;
+    }
+    Ok(())
+}
+
 pub(crate) fn capture_rank(
     request: &CaptureRequest,
     recorder: Option<&Recorder>,
@@ -3271,61 +3356,7 @@ pub(crate) fn capture_rank(
         let execution = super::binding::execution(execution, &allocations)?;
         reach.execution(&execution)?;
         if !request.external_extents.is_empty() {
-            let mut seen_channels = BTreeSet::new();
-            for ext in &request.external_extents {
-                if !seen_channels.insert(ext.channel.clone()) {
-                    return Err(invalid(format!(
-                        "duplicate external_extents table for channel {:?}",
-                        ext.channel
-                    )));
-                }
-                let channel = execution
-                    .async_transfers
-                    .iter()
-                    .find(|ch| ch.name == ext.channel)
-                    .ok_or_else(|| {
-                        invalid(format!(
-                            "external_extents references unknown async transfer channel {:?}",
-                            ext.channel
-                        ))
-                    })?;
-                if ext.segments.is_empty() {
-                    return Err(invalid(format!(
-                        "external_extents channel {:?} requires at least one segment",
-                        ext.channel
-                    )));
-                }
-                let dir_bytes = fs::read(&ext.directory).map_err(|e| {
-                    invalid(format!(
-                        "read external extent directory {}: {e}",
-                        ext.directory.display()
-                    ))
-                })?;
-                let mut resolved_segments = Vec::with_capacity(ext.segments.len());
-                let align = u64::from(channel.alignment);
-                for (seg_idx, seg_path) in ext.segments.iter().enumerate() {
-                    let meta = fs::metadata(seg_path).map_err(|e| {
-                        invalid(format!(
-                            "stat external extent segment {}: {e}",
-                            seg_path.display()
-                        ))
-                    })?;
-                    let len = meta.len();
-                    if len == 0 || len % align != 0 {
-                        return Err(invalid(format!(
-                            "external extent segment {} length {len} must be a positive multiple of {align}",
-                            seg_path.display()
-                        )));
-                    }
-                    resolved_segments.push((seg_idx as u32, 0u64, len));
-                }
-                helios_core::async_transfer::decode_extent_directory(
-                    &dir_bytes,
-                    &resolved_segments,
-                    channel.alignment,
-                )
-                .map_err(invalid)?;
-            }
+            validate_external_extents(&execution, &request.external_extents)?;
             output.external_extents = request.external_extents.clone();
         }
         output.index.ranks[0].execution = Some(execution);
@@ -5493,6 +5524,66 @@ mod tests {
         let (read, reused) = allocation_scan_ranges(&allocation, &skip_numeric);
         assert_eq!(read, vec![(0, 0x4000)]);
         assert!(reused.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn validate_external_extents_enforces_container_alignment_and_nonempty_directory()
+    -> ExportResult<()> {
+        let dir = tempfile::tempdir()?;
+        let seg_path = dir.path().join("seg0.bin");
+        let dir_path = dir.path().join("dir.bin");
+        let empty_dir_path = dir.path().join("empty.bin");
+        std::fs::write(&seg_path, vec![0xAAu8; 8192])?;
+        let mut entry = Vec::with_capacity(24);
+        entry.extend_from_slice(&0u32.to_le_bytes());
+        entry.extend_from_slice(&0u32.to_le_bytes());
+        entry.extend_from_slice(&0u64.to_le_bytes());
+        entry.extend_from_slice(&4096u64.to_le_bytes());
+        std::fs::write(&dir_path, &entry)?;
+        std::fs::write(&empty_dir_path, b"")?;
+
+        let make_exec = |alignment: u32| wire::Execution {
+            async_transfers: vec![wire::AsyncTransfer {
+                name: "experts".into(),
+                alignment,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let input = vec![crate::export::ExternalExtentInput {
+            channel: "experts".into(),
+            directory: dir_path.clone(),
+            segments: vec![seg_path.clone()],
+        }];
+
+        // 4 KiB matches core container alignment and passes validation.
+        validate_external_extents(&make_exec(4096), &input)?;
+
+        // Any alignment above container::ALIGNMENT (4 KiB) would pass at base=0 yet fail at load.
+        let err = validate_external_extents(&make_exec(8192), &input)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("exceeds core container alignment 4096"), "{err}");
+
+        // Invalid alignments below MIN_ALIGNMENT (including 0) fail cleanly without panicking.
+        for bad in [0, 512, 6144] {
+            assert!(
+                validate_external_extents(&make_exec(bad), &input).is_err(),
+                "alignment {bad} must be rejected"
+            );
+        }
+
+        // Empty directory cannot be wrapped as a non-empty safetensors payload.
+        let empty_input = vec![crate::export::ExternalExtentInput {
+            channel: "experts".into(),
+            directory: empty_dir_path,
+            segments: vec![seg_path],
+        }];
+        let err = validate_external_extents(&make_exec(4096), &empty_input)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("is empty"), "{err}");
         Ok(())
     }
 }
