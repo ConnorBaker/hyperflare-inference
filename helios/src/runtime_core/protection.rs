@@ -3001,6 +3001,8 @@ mod payload_core_tests {
                 node_count: 1,
                 edge_count: 0,
                 functions: vec![0],
+                min_compute_sms: 0,
+                max_cluster_size: 0,
             }],
             execution: Some(crate::runtime_core::wire::Execution {
                 abi_version: 2,
@@ -3086,6 +3088,8 @@ mod payload_core_tests {
                 node_count: 1,
                 edge_count: 0,
                 functions: vec![0],
+                min_compute_sms: 0,
+                max_cluster_size: 0,
             }],
             execution: Some(crate::runtime_core::wire::Execution {
                 abi_version: 2,
@@ -4662,6 +4666,8 @@ mod payload_core_tests {
                 node_count: 1,
                 edge_count: 0,
                 functions: vec![0],
+                min_compute_sms: 0,
+                max_cluster_size: 0,
             }],
             execution: Some(crate::runtime_core::wire::Execution {
                 abi_version: 2,

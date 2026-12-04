@@ -657,32 +657,47 @@ then rebased onto the live addresses and validated, and the server starts
 from this reconstructed contract. `flare run CORE` in
 `flare-cli/src/main.rs` starts the shared server directly from the typed contract.
 
-When a single-rank core declares an entry in `Execution.persistent_workers`
-(repeated field 8; at most one entry is currently accepted, and multi-rank or
-multi-host cluster cores declaring a persistent worker are rejected),
-`NativeResources` resolves the CUDA driver Green Context entrypoints optionally
-at driver load (failing load explicitly only when a core requires them on an
-unsupported driver), retains the device's primary context, and partitions device
-SMs with `cuDevSmResourceSplit` into disjoint structured SM resource groups:
-two groups (a `worker` green context aligned to the device's co-scheduled SM
-alignment and a `compute` backfill green context preserving co-scheduled SM
-alignment for multi-CTA cluster launches) when prefix-cache offload does not use
-GPU compression, or three groups (`worker`, one minimal aligned `codec` green
-context, and `compute` backfill) when prefix-cache offload is enabled with
-`--lossless-kv-compression gpu` (failing load explicitly if remaining SMs cannot
-form a structured compute partition). Helios applies the core's recorded CUDA
-context limits and cache configuration to the primary context and every created
-green context (`worker`, `compute`, and `codec` when present), and opens
-non-blocking streams for the worker and compute contexts. Offload transfers and
-GPU KV-codec kernels bind the `codec` green context when present and the rank's
-base context otherwise, while host slab registration remains portable
-(`CU_MEMHOSTREGISTER_PORTABLE`) on the base context. All modules, kernels, graph
-executables, and host prefix-store GPU codec modules are loaded, instantiated
-under their partition's green context (clamping cooperative grids to that
-partition's SM count), and uploaded on their partition's non-blocking stream
-before the persistent worker starts; `ModelRuntime` opens the host prefix store
-before constructing `RankExecutor` so `cuModuleLoadData` for embedded GPU codec
-kernels finishes before any worker graph launches. The executor launches the
+When a core declares an entry in `Execution.persistent_workers` (repeated field
+8; at most one entry is accepted on single-rank cores, and multi-rank or
+multi-host cluster cores declaring a persistent worker are rejected) or when
+prefix-cache offload enables `--lossless-kv-compression gpu` on any single-rank
+or multi-rank core, `NativeResources` resolves the CUDA driver Green Context
+entrypoints optionally at driver load (failing load explicitly only when a core
+or offload configuration requires them on an unsupported driver), retains the
+device's primary context, and partitions device SMs into disjoint green
+contexts: two groups `(worker, compute)` for persistent-worker cores without
+GPU compression, two groups `(codec, compute)` for standard cores with
+`--lossless-kv-compression gpu`, or three groups `(worker, codec, compute)` when
+both are active. On CUDA 13.1+ drivers Helios partitions SMs with
+`cuDevSmResourceSplit` (giving the compute group backfill discovery and
+co-scheduled SM alignment); on CUDA 13.0 drivers lacking
+`cuDevSmResourceSplit`, Helios falls back to `cuDevSmResourceSplitByCount`,
+placing the compute partition in the structured `result[0]` group and, for
+three-way splits, refreshing the remainder through a temporary green context to
+split `worker` and `codec`. Helios validates the compute partition's
+driver-reported SM count and co-scheduled alignment against the maximum
+`min_compute_sms` and `max_cluster_size` across non-worker graphs (failing load
+explicitly with `--lossless-kv-compression cpu` guidance when remaining SMs or
+cluster alignment cannot satisfy the core's graphs), applies the core's recorded
+CUDA context limits and cache configuration to the primary context and every
+created green context (`compute`, plus `worker` and `codec` when present), and
+opens non-blocking streams for the created worker and compute contexts. Offload
+transfers and GPU KV-codec kernels bind the `codec` green context when present
+and the rank's base context otherwise, while host slab registration remains
+portable (`CU_MEMHOSTREGISTER_PORTABLE`) on the base context. `Stream::open`
+and `Stream::open_lowest_priority` query `cuStreamGetGreenCtx` once and route
+Green Context streams through `cuMemcpyAsync` inside `Stream::copy_batch` to
+avoid R580 driver faults on `cuMemcpyBatchAsync_v2` against `cuMemMap` VMM
+ranges. All modules, kernels, graph executables, and host prefix-store GPU codec
+modules are loaded, instantiated under their partition's green context (clamping
+cooperative grids to that partition's SM count and validating each graph's
+`min_compute_sms`, `max_cluster_size`, and per-node
+`CU_LAUNCH_ATTRIBUTE_CLUSTER_DIMENSION` attributes against the partition's SM
+count and driver-reported co-scheduled alignment), and uploaded on their
+partition's non-blocking stream before any persistent worker starts;
+`ModelRuntime` opens the host prefix store before constructing `RankExecutor` so
+`cuModuleLoadData` for embedded GPU codec kernels finishes before any worker
+graph launches. When a persistent worker is declared, the executor launches the
 worker graph once on its worker stream only after startup completes, while
 compute graphs replay on the compute green context. When the entry also declares
 an optional mapped-host `metrics` reference with positive `metrics_count`,
@@ -700,12 +715,12 @@ context before any rank frees shared memory; second, while `Memory::MappedHost`
 mailboxes and CUDA contexts remain live, Engram background workers and prefix
 offload workers join, after which every rank destroys its streams, executables,
 modules, and allocations (draining active telemetry counter readers before
-unmapping); third, every rank destroys all created green contexts (worker,
-compute, and optional codec, clearing rather than restoring the caller's current
-context if it referred to any destroyed green context), virtual-address
-reservations, and primary CUDA contexts in reverse rank order. If any rank fails
-drain, all ranks retain their CUDA and host resources until process
-exit.
+unmapping); third, every rank destroys all created green contexts (`compute`,
+plus `worker` and `codec` when present, clearing rather than restoring the
+caller's current context if it referred to any destroyed green context),
+virtual-address reservations, and primary CUDA contexts in reverse rank order.
+If any rank fails drain, all ranks retain their CUDA and host resources until
+process exit.
 
 Before CUDA initialization or serving worker threads, Flare restricts
 `CUDA_VISIBLE_DEVICES` to `--gpus`, resolving indices within an inherited mask.
