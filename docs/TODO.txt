@@ -315,7 +315,7 @@
     integration test. A CRLF checkout changes the hash used by the upgrade check.
 
 [ ] Qualify the Windows desktop client beyond Windows 11 ARM64: x64 linking and
-    inference, Flare.exe on a machine without the development environment,
+    inference, flare-app.exe on a machine without the development environment,
     transfer interruption, switching under load, accessibility, and recovery
     from sleep or GPU reset. See flare-winui/README.md.
 
