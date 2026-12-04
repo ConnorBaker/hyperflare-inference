@@ -358,18 +358,21 @@ in flight (`NoUnmapWhileInflight`), permanent retention after failed drain
 (`StoppedHasZeroInflight`), bounded total and background hardware concurrency
 (`BoundedHardwareDepth`), exact conservation of internal bounce slots across
 in-flight I/O, queued follow-on DMA, and in-flight DMA (`BounceSlotConservation`),
-and drained queues once shutdown begins (`DrainingHasEmptyQueues`).
+drained queues once shutdown begins (`DrainingHasEmptyQueues`), and retained
+in-flight and bounce ownership after partial CUDA DMA submission faults until
+confirmed hardware drain (`FaultedDmaRetainsOwnership`).
 
 `async_transfer::lifecycle_tests::async_transfer_scheduler_matches_lifecycle_model`
 drives production `TransferScheduler` transitions (`start`, `enqueue`,
 `cancel_epoch`, `dispatch_io`, `complete_io`, `dispatch_dma`, `complete_dma`,
-`begin_drain`, `finish_drain`, `fail_drain`) across priority preemption,
-epoch cancellation, fused bounce-staged transfers, and confirmed vs. failed
-drain. Its 13-integer projection carries the phase, active epoch, queued I/O and
-DMA counts, demand/background in-flight I/O and DMA counts, bounce-slot
-partition, and release predicate. Linux `io_uring` submission, CUDA Copy Engine
-ordering, `cuStreamWriteValue64` completion signaling, and pinned host memory
-registration require their separate CUDA integration tests.
+`mark_dma_faulted`, `begin_drain`, `finish_drain`, `fail_drain`) across priority
+preemption, epoch cancellation, fused bounce-staged transfers, partial-DMA fault
+retention, error-sentinel completion notices, and confirmed vs. failed drain.
+Its 14-integer projection carries the phase, active epoch, queued I/O and DMA
+counts, demand/background in-flight I/O and DMA counts, bounce-slot partition,
+release predicate, and faulted in-flight DMA count. Linux `io_uring` submission,
+CUDA Copy Engine ordering, `cuStreamWriteValue64` completion signaling, and
+pinned host memory registration require their separate CUDA integration tests.
 
 ## Assumptions and limits
 

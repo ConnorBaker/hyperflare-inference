@@ -699,28 +699,49 @@ Before CUDA initialization or serving worker threads, Flare restricts
 `CUDA_VISIBLE_DEVICES` to `--gpus`, resolving indices within an inherited mask.
 
 When a core declares `Capacity::DEVICE_POOL` allocations and
-`Execution.async_transfers` channels, `allocate_caches` first reserves
-`pinned_bytes.div_ceil(512) + 256 MiB` of VRAM per rank for `cuMemHostRegister_v2`
-GPU MMU page tables and worker streams (covering each channel's planned pinned
-`HOST_POOL` and bounded internal bounce pool, which is disabled when channel
-alignment exceeds 32 MiB), then sizes and maps each `DEVICE_POOL` at its fixed
-reserved CUDA virtual address before computing KV page capacity (leaving space
-for execution state rows and the minimum KV cache requirement, bounded by
-`--pool-vram-memory` / `[memory] pool_vram`). Across tensor-parallel ranks,
-`DEVICE_POOL` physical byte capacity is agreed as the minimum across ranks, and
-`Execution.buffers` views backed by that allocation are rewritten to
-`floor(agreed_bytes / row_bytes)` leading rows (truncating any partial trailing
-row). `NativeResources::prepare_async_transfers` authenticates and opens the
-4 KiB-aligned `RankBody.external_extents` payload segments directly (`O_DIRECT`
-on Linux), allocates each channel's runtime-sized pinned `HOST_POOL` (clamped to
-the planned per-rank host ceiling from `allocate_caches`, with an internal
-pinned bounce pool when enabled), writes immutable startup geometry into the
-mapped-host `ControlHeader`, and starts the channel workers before executing
-`Execution.tuning_graphs`. Shutdown stops and drains all async transfer
-channels after compute streams drain and before unmapping device or mapped-host
-storage; unconfirmed drain transitions the channel to `FailedDrain` and retains
-pinned memory and CUDA handles until process exit. Cores without
-`Execution.async_transfers` channels bypass this path completely.
+`Execution.async_transfers` channels, `NativeModel` rejects cores whose graphs
+also contain Copy Engine `Memory::Peer` copy nodes at load time, preventing
+unbounded Copy Engine deadlocks when in-graph demand transfers cannot yield to
+`CopyEngineGate`. During `allocate_caches`, discrete-GPU ranks reserve host RAM
+after subtracting planned prefix-cache offload and vision input windows
+(`host_future`), reserve `pinned_bytes.div_ceil(512) + 256 MiB` of VRAM per
+rank for `cuMemHostRegister_v2` GPU MMU page tables and worker streams
+(covering each channel's planned pinned `HOST_POOL` and bounded internal bounce
+pool, which is disabled when channel alignment exceeds 32 MiB), and deduct the
+pinned host reservation from prefix-cache capture growth. On integrated
+unified-DRAM GPUs (such as GB10 and Jetson), `HOST_POOL`, `bounce_pool`,
+`DEVICE_POOL`, and KV caches draw from the same physical DRAM: `HOST_POOL`
+defaults to zero unless `--pool-ram-memory` is explicitly configured, explicit
+host-pool limits are bounded above the minimum KV cache requirement, and the
+full `pinned_bytes + pinned_bytes.div_ceil(512) + 256 MiB` is deducted from the
+unified cache budget before sizing `DEVICE_POOL`. Helios then sizes each
+`DEVICE_POOL` (leaving room for execution state rows and the minimum KV cache
+requirement, bounded by `--pool-vram-memory` / `[memory] pool_vram`), agrees on
+the elementwise minimum across local ranks and across multi-host cluster ranks
+through `CacheAgreement::device_pools`, maps each pool at its fixed reserved
+CUDA virtual address, and rewrites `Execution.buffers` views backed by that
+allocation to `floor(agreed_bytes / row_bytes)` leading rows (truncating any
+partial trailing row). `NativeResources::prepare_async_transfers` authenticates
+and opens the 4 KiB-aligned `RankBody.external_extents` payload segments
+directly (`O_DIRECT` on Linux), allocates each channel's runtime-sized pinned
+`HOST_POOL` (clamped to the planned per-rank host ceiling from
+`allocate_caches`, with an internal pinned bounce pool when enabled), writes
+immutable startup geometry into the mapped-host `ControlHeader`, and blocks in
+`start()` until each channel worker binds its CUDA context, allocates its event
+pool, and publishes `ControlHeader.worker_state = Running` before executing
+`Execution.tuning_graphs`. All device completion writes serialize on the
+channel's single Copy Engine stream, host completion mirrors advance
+monotonically via `fetch_max`, and storage or CUDA transfer failures publish
+the bit-63 fault sentinel (`COMPLETION_ERROR_BIT | error_code`) rather than the
+caller's requested success cookie. Partial DMA submission failures after
+`cuMemcpyHtoDAsync_v2` retain their in-flight and bounce-slot ownership until
+hardware stream drain is confirmed. Shutdown stops and drains all async
+transfer channels after compute streams drain (bounding Linux `io_uring` waits
+with a kernel timespec), invalidates mapped-host control telemetry before
+unmapping device or mapped-host storage, and on unconfirmed drain transitions
+the channel to `FailedDrain` while retaining pinned memory, storage handles,
+and CUDA handles until process exit. Cores without `Execution.async_transfers`
+channels bypass this path completely.
 When omitted, the list contains the first N visible GPUs for the core's N
 local ranks, or one GPU per host for a multi-host core. Core loading finishes
 its progress threads before setting visibility. Hub revision detection queries

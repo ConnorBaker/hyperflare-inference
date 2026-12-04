@@ -33,7 +33,7 @@ CHECKS = [("Lifecycle", TEST, "LIFECYCLE_EDGE ", 14),
           ("CheckpointReservation", "scheduler::checkpoint_lifecycle_tests::",
            "CHECKPOINT_RESERVATION_EDGE ", 16),
           ("AsyncTransfer", "async_transfer::lifecycle_tests::async_transfer_scheduler_matches_lifecycle_model",
-           "ASYNC_TRANSFER_EDGE ", 13)]
+           "ASYNC_TRANSFER_EDGE ", 14)]
 MODELS = [check[0] for check in CHECKS] + ["RankDispatch"]
 
 
@@ -418,6 +418,16 @@ def main():
                  "             !.bQDma = 0,\n"
                  "             !.freeBounce = @])",
                  "BounceSlotConservation"),
+                ("AsyncTransfer",
+                 "MarkDmaFaulted(before, after) ==\n"
+                 "    /\\ before.phase \\in {RUNNING, DRAINING}\n"
+                 "    /\\ before.faultedDma < before.inDemDma + before.inBgDma\n"
+                 "    /\\ after = WithRelease([before EXCEPT !.faultedDma = @ + 1])",
+                 "MarkDmaFaulted(before, after) ==\n"
+                 "    /\\ before.phase \\in {RUNNING, DRAINING}\n"
+                 "    /\\ before.faultedDma < before.inDemDma + before.inBgDma\n"
+                 "    /\\ after = WithRelease([before EXCEPT !.faultedDma = @ + 1, !.inDemDma = 0, !.inBgDma = 0])",
+                 "FaultedDmaRetainsOwnership"),
             ]
             with ThreadPoolExecutor(max_workers=min(args.jobs, len(model_mutations))) as pool:
                 futures = [
@@ -722,6 +732,18 @@ def main():
                  "matches!(self.state, ChannelState::Idle | ChannelState::Stopped)",
                  "matches!(self.state, ChannelState::Idle | ChannelState::Stopped | ChannelState::FailedDrain)",
                  "failed drain must retain pinned memory"),
+                ("failed io signaled success cookie",
+                 "                    signal_value: completion_error_sentinel(ErrorCode::IoFailure),",
+                 "                    signal_value: op.signal_value,",
+                 "failed transfer must signal error sentinel, not success value"),
+                ("failed dma signaled success cookie",
+                 "                completion_error_sentinel(ErrorCode::CudaFailure)\n            },\n            error: if ok {\n                ErrorCode::Ok\n            } else {\n                ErrorCode::CudaFailure\n            },",
+                 "                op.signal_value\n            },\n            error: if ok {\n                ErrorCode::Ok\n            } else {\n                ErrorCode::CudaFailure\n            },",
+                 "failed transfer must signal error sentinel, not success value"),
+                ("faulted dma freed bounce slot early",
+                 "        op.faulted = true;\n        let completion_slot = op.completion_slot;",
+                 "        op.faulted = true;\n        if let Some(slot) = op.bounce_slot.take() { self.free_bounce_slots.push(slot); }\n        let completion_slot = op.completion_slot;",
+                 "faulted DMA must retain inflight and bounce ownership"),
             ])
             restored_bin = build_test_binary(cargo)
             run_observed_checks(restored_bin, directory, args.java, jar, args.jobs)
