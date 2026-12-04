@@ -148,7 +148,7 @@ pub struct NativeResources {
 // owning context, and mutable ownership serializes loading and destruction.
 unsafe impl Send for NativeResources {}
 
-fn merge_sorted_intervals(mut intervals: Vec<(u64, u64)>) -> Vec<(u64, u64)> {
+pub(super) fn merge_sorted_intervals(mut intervals: Vec<(u64, u64)>) -> Vec<(u64, u64)> {
     intervals.retain(|&(start, end)| start < end);
     intervals.sort_unstable();
     let mut merged: Vec<(u64, u64)> = Vec::new();

@@ -1317,13 +1317,11 @@ fn best_effort_drain_peers(
             let mut exited = false;
             loop {
                 match peer.receiver.try_recv() {
-                    Ok(Ok(Reply::Drained))
-                    | Ok(Err(_))
-                    | Err(mpsc::TryRecvError::Disconnected) => {
+                    Ok(Ok(Reply::Drained)) | Err(mpsc::TryRecvError::Disconnected) => {
                         exited = true;
                         break;
                     }
-                    Ok(Ok(_)) => {
+                    Ok(Ok(_)) | Ok(Err(_)) => {
                         made_progress = true;
                         continue;
                     }
@@ -4265,6 +4263,77 @@ mod tests {
         // Clean up the synthetic wedged thread so test exit does not leak it.
         {
             let (lock, cv) = &*release_wedged;
+            *lock.lock().unwrap() = true;
+            cv.notify_all();
+        }
+        let _ = peers[0].thread.take().unwrap().join();
+    }
+
+    #[test]
+    fn best_effort_drain_peers_does_not_block_joining_peer_that_sent_err_before_exiting() {
+        let ring = Arc::new(DispatchRing::new(16, 3));
+        let release_draining = Arc::new((Mutex::new(false), Condvar::new()));
+
+        // Peer 0 sends Err(...) (matching validate_submission failure) while still blocked
+        // draining outstanding frames and not yet exited.
+        let (cmd_tx0, _cmd_rx0) = mpsc::channel::<Command>();
+        let (rep_tx0, rep_rx0) = mpsc::channel::<Result<Reply>>();
+        rep_tx0
+            .send(Err(invalid("validation failed while frame in flight")))
+            .unwrap();
+        let release0 = release_draining.clone();
+        let t0 = thread::spawn(move || {
+            let _keep_sender_open = rep_tx0;
+            let (lock, cv) = &*release0;
+            let guard = lock.lock().unwrap();
+            drop(cv.wait_while(guard, |done| !*done));
+            Shutdown {
+                drained: false,
+                error: Some(invalid("still draining")),
+            }
+        });
+
+        // Peer 1 drains cleanly while peer 0 stays blocked after sending Err(...).
+        let (cmd_tx1, _cmd_rx1) = mpsc::channel::<Command>();
+        let (rep_tx1, rep_rx1) = mpsc::channel::<Result<Reply>>();
+        rep_tx1.send(Ok(Reply::Drained)).unwrap();
+        let t1 = thread::spawn(move || Shutdown {
+            drained: true,
+            error: None,
+        });
+
+        let mut peers = vec![
+            Peer {
+                sender: cmd_tx0,
+                receiver: rep_rx0,
+                thread: Some(t0),
+            },
+            Peer {
+                sender: cmd_tx1,
+                receiver: rep_rx1,
+                thread: Some(t1),
+            },
+        ];
+
+        let started = Instant::now();
+        best_effort_drain_peers(&ring, &mut peers, false, Duration::from_millis(50), None);
+        let elapsed = started.elapsed();
+
+        assert!(
+            peers[0].thread.is_some(),
+            "peer that sent Err(...) but has not exited or disconnected must not block in join()"
+        );
+        assert!(
+            peers[1].thread.is_none(),
+            "healthy peer behind an Err-sending blocked peer must still be joined"
+        );
+        assert!(
+            elapsed < Duration::from_secs(1),
+            "best_effort_drain_peers must remain bounded by timeout (elapsed={elapsed:?})"
+        );
+
+        {
+            let (lock, cv) = &*release_draining;
             *lock.lock().unwrap() = true;
             cv.notify_all();
         }

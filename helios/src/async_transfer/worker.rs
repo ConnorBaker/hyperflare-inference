@@ -312,6 +312,15 @@ enum EventCompletionAction {
     HostAndDevice(u32, u64),
 }
 
+impl EventCompletionAction {
+    fn host_mirror_on_drain(self, hardware_signaled: bool) -> Option<(u32, u64)> {
+        match self {
+            Self::HostOnly(slot, val) if hardware_signaled => Some((slot, val)),
+            _ => None,
+        }
+    }
+}
+
 struct PendingEventDma {
     op_id: OpId,
     event: Handle,
@@ -1040,7 +1049,9 @@ fn worker_main(mut args: WorkerThreadArgs) -> WorkerExit {
                     op_id: done.op_id,
                     pending_notice: None,
                     hardware_signaled: done.hardware_signaled,
-                    host_mirror_on_drain: None,
+                    host_mirror_on_drain: done
+                        .completion_action
+                        .host_mirror_on_drain(done.hardware_signaled),
                 });
             }
         }
@@ -1177,12 +1188,8 @@ fn worker_main(mut args: WorkerThreadArgs) -> WorkerExit {
                 // Retain `dma` and its bounce slot in `scheduler.inflight_dma` until `copy_stream`
                 // confirms drain (or permanently into `FailedDrain`).
                 free_events.push(ev);
-                let host_mirror_on_drain = match completion_action {
-                    EventCompletionAction::HostOnly(slot, val) if hardware_signaled => {
-                        Some((slot, val))
-                    }
-                    _ => None,
-                };
+                let host_mirror_on_drain =
+                    completion_action.host_mirror_on_drain(hardware_signaled);
                 let pending_notice = scheduler.mark_dma_faulted(dma.op_id, hardware_signaled);
                 untracked_faulted_dmas.push(UntrackedFaultedDma {
                     op_id: dma.op_id,
@@ -1928,5 +1935,22 @@ mod unit_tests {
         guard.store_worker_state(ChannelState::Stopped);
         guard.invalidate();
         assert_eq!(guard.read_counters(), live_counters);
+    }
+
+    #[test]
+    fn host_mirror_on_drain_preserves_hardware_signaled_host_only_completions() {
+        assert_eq!(
+            EventCompletionAction::HostOnly(4, 999).host_mirror_on_drain(true),
+            Some((4, 999))
+        );
+        assert_eq!(
+            EventCompletionAction::HostOnly(4, 999).host_mirror_on_drain(false),
+            None
+        );
+        assert_eq!(
+            EventCompletionAction::HostAndDevice(4, 999).host_mirror_on_drain(true),
+            None
+        );
+        assert_eq!(EventCompletionAction::None.host_mirror_on_drain(true), None);
     }
 }
