@@ -703,3 +703,101 @@ def test_compiler_does_not_serialize_preparation_session_resources(recorded):
         assert session.resource is token
     finally:
         context.reset(token)
+
+
+@pytest.mark.parametrize(
+    ("total_gib", "available_mib", "headroom_mib", "cpu_limit", "expected_workers", "expected_flushes"),
+    [
+        # 8 GiB unified SoC with ~520 MiB free (e.g. Gemma 4 E4B): admits 1 worker via min_worker_bytes.
+        (7.37, 520, 128, 6, 1, 1),
+        # Exact single-worker floor (128 MiB headroom + 256 MiB worker = 384 MiB).
+        (7.37, 384, 128, 6, 1, 1),
+        # 8 GiB unified SoC with ~1980 MiB free (e.g. Gemma 4 E2B): 1 worker below 2 GiB concurrency step.
+        (7.37, 1980, 128, 6, 1, 1),
+        # 8 GiB unified SoC with ~4300 MiB free: admits 2 workers (2 * 2 GiB + 128 MiB <= 4300 MiB).
+        (7.37, 4300, 128, 6, 2, 1),
+        # 16 GiB unified SoC (Orin NX) with 9 GiB free: admits 4 concurrent workers ((9 GiB - 128 MiB) // 2 GiB).
+        (16, 9 * 1024, 128, 6, 4, 1),
+        # 16 GiB unified SoC with enough free RAM to cover all 6 CPU workers skips empty_cache().
+        (16, 13 * 1024, 128, 6, 6, 0),
+    ],
+)
+def test_small_integrated_compile_pool_admits_bounded_workers(
+    monkeypatch, total_gib, available_mib, headroom_mib, cpu_limit, expected_workers, expected_flushes
+):
+    compile_pool, state = _patch_compiler_memory(
+        monkeypatch, integrated=True, available_gib=available_mib / 1024, total_gib=total_gib,
+        cpu_limit=cpu_limit, os_name="posix",
+    )
+    pool = compile_pool.CompilePool("cuda:0", headroom_bytes=headroom_mib << 20)
+    assert pool.workers == expected_workers
+    assert state["flushes"] == expected_flushes
+
+
+@pytest.mark.parametrize(
+    ("available_mib", "headroom_mib"),
+    [
+        # Below 128 MiB OS floor + 256 MiB single-worker floor.
+        (383, 128),
+        # Default headroom_bytes=0 still enforces the 128 MiB OS floor + 256 MiB worker floor.
+        (300, 0),
+        # Explicit reserve/headroom is honored verbatim and never clamped.
+        (1980, 2048),
+    ],
+)
+def test_small_integrated_compile_pool_rejects_exhausted_memory_and_honors_explicit_headroom(
+    monkeypatch, available_mib, headroom_mib
+):
+    compile_pool, _ = _patch_compiler_memory(
+        monkeypatch, integrated=True, available_gib=available_mib / 1024, total_gib=8,
+        cpu_limit=6, os_name="posix",
+    )
+    with pytest.raises(MemoryError, match="no capacity"):
+        compile_pool.CompilePool("cuda:0", headroom_bytes=headroom_mib << 20)
+
+
+def test_small_integrated_compile_pool_boundaries_resampling_and_multi_rank(monkeypatch):
+    # Empty-cache resampling recovers admission on <= 16 GiB Linux integrated SoCs.
+    compile_pool, state = _patch_compiler_memory(
+        monkeypatch, integrated=True, available_gib=300 / 1024, total_gib=8,
+        reclaim_host_gib=256 / 1024, reclaim_free_gib=256 / 1024, cpu_limit=6, os_name="posix",
+    )
+    pool = compile_pool.CompilePool("cuda:0", headroom_bytes=128 << 20)
+    assert state["flushes"] == 1
+    assert pool.workers == 1
+
+    # Multi-rank host sharing on small integrated SoCs caps total workers at the host budget.
+    compile_pool, _ = _patch_compiler_memory(
+        monkeypatch, integrated=True, available_gib=5, total_gib=16, cpu_limit=6, os_name="posix",
+    )
+    resources = [compile_pool.compiler_resources("cuda:0", headroom_bytes=128 << 20) for _ in range(2)]
+    assert compile_pool.allocate_workers(resources, [8, 8], ["host", "host"]) == [1, 1]
+
+    # Exact > 16 GiB integrated boundary keeps the full 8 GiB / 34 GiB / 4 GiB integrated budget.
+    compile_pool, _ = _patch_compiler_memory(
+        monkeypatch, integrated=True, available_gib=12, total_gib=16 + 1 / (1 << 30),
+        cpu_limit=8, os_name="posix",
+    )
+    res_large = compile_pool.compiler_resources("cuda:0")
+    assert (res_large.worker_bytes, res_large.headroom, res_large.min_worker_bytes) == (34 << 30, 8 << 30, 4 << 30)
+
+    # Windows WDDM iGPUs reporting <= 16 GiB GPU budget keep full host budgets.
+    compile_pool, _ = _patch_compiler_memory(
+        monkeypatch, integrated=True, available_gib=24, free_gib=16, total_gib=16,
+        cpu_limit=8, os_name="nt",
+    )
+    res_win = compile_pool.compiler_resources("cuda:0")
+    assert (res_win.worker_bytes, res_win.headroom, res_win.min_worker_bytes) == (34 << 30, 8 << 30, 4 << 30)
+
+    # 16 GiB discrete GPU stays on the discrete 1 GiB device / 8 GiB host / 2 GiB min budget.
+    compile_pool, _ = _patch_compiler_memory(
+        monkeypatch, integrated=False, available_gib=64, free_gib=4, total_gib=16, cpu_limit=16, os_name="posix",
+    )
+    res_disc = compile_pool.compiler_resources("cuda:0", headroom_bytes=1 << 30)
+    assert (res_disc.capacity, res_disc.worker_bytes, res_disc.headroom, res_disc.min_worker_bytes) == (
+        3, 32 << 30, 8 << 30, 2 << 30,
+    )
+    with pytest.raises(ValueError, match="min_worker_bytes"):
+        compile_pool.CompilerResources(1, 4 << 30, 1, 2 << 30, 128 << 20)
+    with pytest.raises(ValueError, match="positive"):
+        compile_pool.CompilerResources(1, 4 << 30, 1, 2 << 30, 128 << 20, 0)
