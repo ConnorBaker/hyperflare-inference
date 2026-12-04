@@ -19,8 +19,7 @@ mod engram;
 #[cfg(test)]
 mod event_tests;
 mod format;
-#[cfg(any(windows, test))]
-mod host;
+pub mod host;
 mod limits;
 mod metadata;
 #[cfg(test)]
@@ -121,9 +120,10 @@ pub struct NativeResources {
     execution: Option<protobuf::wire::Execution>,
     // An integrated GPU (GB10) registers host memory without pinning it.
     integrated: bool,
+    // Windows WDDM and devices lacking identity-addressed host registration back MappedHost via CUDA VMM.
+    host_vmm: bool,
     events: HashMap<String, Handle>,
     cache: Option<flare_selene::CacheGeometry>,
-    #[cfg(windows)]
     host_mappings: Vec<(u64, usize)>,
     green_partition: Option<persistent_worker::GreenContextPartition>,
     persistent_worker: Option<Arc<persistent_worker::PersistentWorkerRuntime>>,
@@ -359,9 +359,10 @@ impl NativeResources {
             }
             let mut integrated = 0;
             driver.check(
-                "cuDeviceGetAttribute",
-                (driver.device_attribute)(&mut integrated, 18, device),
+                "cuDeviceGetAttribute(INTEGRATED)",
+                (driver.device_attribute)(&mut integrated, driver::CU_DEVICE_ATTRIBUTE_INTEGRATED, device),
             )?;
+            let host_vmm = host::use_host_vmm(&driver, device)?;
             if let Some(execution) = core.execution.as_ref()
                 && execution.persistent_workers.len() > 1
             {
@@ -420,9 +421,9 @@ impl NativeResources {
                 reservations: vec![],
                 execution: core.execution.clone(),
                 integrated: integrated != 0,
+                host_vmm,
                 events: HashMap::new(),
                 cache: None,
-                #[cfg(windows)]
                 host_mappings: Vec::new(),
                 green_partition: None,
                 persistent_worker: None,
@@ -540,8 +541,7 @@ impl NativeResources {
     }
 
     unsafe fn allocate(&mut self, core: &Core, phase: &Phase) -> Result<()> {
-        #[cfg(windows)]
-        if self.host_mappings.is_empty() {
+        if self.host_vmm && self.host_mappings.is_empty() {
             unsafe { self.allocate_host(core)? };
         }
         let driver = self.driver.clone();
@@ -622,7 +622,7 @@ impl NativeResources {
                         }
                         Memory::MappedHost => {
                             #[cfg(unix)]
-                            {
+                            if !self.host_vmm {
                                 let mapped = libc::mmap(
                                     address as Handle,
                                     allocation.nbytes,
@@ -688,7 +688,7 @@ impl NativeResources {
                         }
                         Memory::MappedHost => {
                             #[cfg(unix)]
-                            {
+                            if !self.host_vmm {
                                 let mut gpu = 0;
                                 driver.check(
                                     "cuMemHostGetDevicePointer_v2",
@@ -1829,7 +1829,7 @@ impl NativeResources {
                     }
                     (Memory::MappedHost, _) => {
                         #[cfg(unix)]
-                        {
+                        if !self.host_vmm {
                             (self.driver.host_unregister)(allocation.address as Handle);
                             libc::munmap(allocation.address as Handle, allocation.nbytes);
                         }
@@ -1837,7 +1837,6 @@ impl NativeResources {
                     (Memory::Peer, _) => {}
                 }
             }
-            #[cfg(windows)]
             for (address, bytes) in self.host_mappings.drain(..).rev() {
                 (self.driver.unmap)(address, bytes);
             }
