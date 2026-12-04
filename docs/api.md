@@ -779,14 +779,17 @@ An output limit or user stop omits a strict call that began but did not finish;
 EOS inside such a call produces an error. A required or named tool choice
 still fails if no qualifying call completed.
 An active strict function tool attaches a request grammar for the entire
-generation, including reasoning, prose, and tool calls. While generation is inside
-an open reasoning region declared by the output envelope, tokens are validated on
-the host without device masks so speculative widths and two-frame pipelining stay
-active; once reasoning closes (or if a token violates the grammar), the runtime
-transitions to device-masked decoding at MTP width one with one step in flight
-for any decode batch containing it. Outside open reasoning—including prose when
-`tool_choice: "auto"` produces only prose—device grammar enforcement applies
-from the start. See the [native replay loop](core-design.md#native-replay-loop).
+generation, including reasoning, prose, and tool calls. While generation is inside an open reasoning region declared by the output
+envelope, tokens are validated on the host without per-step vocabulary mask
+recomputation: non-speculative models keep one step in flight with an all-ones
+mask and toggle the synced mask in place when reasoning closes, while
+speculative models keep full speculative widths and two-frame pipelining active
+and transition via in-place toggle or terminal-checkpoint restore (falling back
+to rollback on burst overshoot or grammar rejection). Outside open
+reasoning—including prose when `tool_choice: "auto"` produces only prose—device
+grammar enforcement applies at MTP width one with one step in flight for any
+decode batch containing it. See the
+[native replay loop](core-design.md#native-replay-loop).
 Active strict tools on unsupported parsers, `strict: true` on custom or
 Messages tools, and invalid strict schemas return HTTP 400. Custom Lark
 answer grammars cannot be combined with active strict tools on DSML, Qwen

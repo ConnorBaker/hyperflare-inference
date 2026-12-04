@@ -282,6 +282,10 @@ impl LiveRequest {
         self.deferred_prefill
     }
 
+    pub fn paused_for_park(&self) -> bool {
+        self.paused_for_park
+    }
+
     pub fn checkpoint_accounting(&self) -> CheckpointAccounting {
         self.checkpoints.clone()
     }

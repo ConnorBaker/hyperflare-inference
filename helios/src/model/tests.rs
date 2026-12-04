@@ -165,8 +165,7 @@ fn generic_core_parameters_resolve_pack_and_enforce_text_forward_contracts() {
             vision_token_indices: vec![-1; 4],
             ..Default::default()
         },
-        grammar_mask: None,
-        grammar_enabled: false,
+        grammar: AdmissionGrammar::Disabled,
         ignore_eos: false,
         prompt_logprobs: false,
     });
@@ -419,8 +418,7 @@ fn core_parameters_pack_sparse_permuted_rows_and_preserve_prefix_values() {
                 vision_token_indices: vec![-1; 4],
                 ..Default::default()
             },
-            grammar_mask: None,
-            grammar_enabled: false,
+            grammar: AdmissionGrammar::Disabled,
             ignore_eos: false,
             prompt_logprobs: false,
         });
@@ -549,8 +547,7 @@ fn admission_histogram_seed_and_partial_page_uploads_preserve_native_semantics()
             vision_token_indices: vec![-1; 65],
             ..Default::default()
         },
-        grammar_mask: None,
-        grammar_enabled: false,
+        grammar: AdmissionGrammar::Disabled,
         ignore_eos: false,
         prompt_logprobs: false,
     });
@@ -698,8 +695,7 @@ fn large_prefill_uploads_preserve_token_position_and_image_indices_without_tail_
             ..Default::default()
         },
         prompt,
-        grammar_mask: None,
-        grammar_enabled: false,
+        grammar: AdmissionGrammar::Disabled,
         ignore_eos: false,
         prompt_logprobs: false,
     });
@@ -1011,8 +1007,7 @@ fn packing_follows_value_bindings_after_buffers_and_model_are_renamed() {
             positions: (0..65).map(|p| [p; 3]).collect(),
             ..Default::default()
         },
-        grammar_mask: Some(vec![i32::MIN; config.contract.vocabulary.div_ceil(32)]),
-        grammar_enabled: true,
+        grammar: AdmissionGrammar::Masked(vec![i32::MIN; config.contract.vocabulary.div_ceil(32)]),
         ignore_eos: false,
         prompt_logprobs: false,
     });
@@ -1139,8 +1134,7 @@ fn legacy_copy_bindings_pack_neutral_sentinels_without_copy_proposals() {
             vision_token_indices: vec![-1; 65],
             ..Default::default()
         },
-        grammar_mask: None,
-        grammar_enabled: false,
+        grammar: AdmissionGrammar::Disabled,
         ignore_eos: false,
         prompt_logprobs: false,
     });
@@ -1257,8 +1251,7 @@ fn mixed_native_uploads_pack_prompt_after_the_decode_extent_and_sample_only_elig
                     vision_token_indices: vec![-1; count],
                     ..Default::default()
                 },
-                grammar_mask: None,
-                grammar_enabled: false,
+                grammar: AdmissionGrammar::Disabled,
                 ignore_eos: false,
                 prompt_logprobs: false,
             });
@@ -1473,8 +1466,7 @@ fn state_transfer_and_resume_upload_fixture() {
                 vision_token_indices: vec![-1; 64],
                 ..Default::default()
             },
-            grammar_mask: None,
-            grammar_enabled: false,
+            grammar: AdmissionGrammar::Disabled,
             ignore_eos: false,
             prompt_logprobs: false,
         });
@@ -1689,8 +1681,7 @@ fn grammar_packing_fixture() -> (
             max_new_tokens: 512,
             prompt: vec![7; 66],
             data: PromptData::default(),
-            grammar_mask: None,
-            grammar_enabled: false,
+            grammar: AdmissionGrammar::Disabled,
             ignore_eos: false,
             prompt_logprobs: false,
         }));
@@ -1744,16 +1735,16 @@ fn grammar_mask_packing_preserves_bits_row_layout_and_transitions() {
                     expected.fill(0);
                 }
                 for (slot, admission) in admissions.iter_mut().enumerate() {
-                    admission.as_mut().unwrap().grammar_mask = match (round, slot) {
-                        (0, 1) | (1, 6) => Some(
+                    admission.as_mut().unwrap().grammar = match (round, slot) {
+                        (0, 1) | (1, 6) => AdmissionGrammar::Masked(
                             (0..words)
                                 .map(|i| [i32::MIN, i32::MAX, 0, -1][i % 4])
                                 .collect(),
                         ),
-                        (0, 6) => Some(vec![0; words]),
-                        (1, 3) => Some(vec![1; words]),
-                        (3, 1) => Some(vec![]),
-                        _ => None,
+                        (0, 6) => AdmissionGrammar::Masked(vec![0; words]),
+                        (1, 3) => AdmissionGrammar::Masked(vec![1; words]),
+                        (3, 1) => AdmissionGrammar::Masked(vec![]),
+                        _ => AdmissionGrammar::Disabled,
                     };
                 }
                 pack_inputs(&mut inputs, &config, &scheduler, &step, &admissions).unwrap();
@@ -1775,9 +1766,9 @@ fn grammar_mask_packing_preserves_bits_row_layout_and_transitions() {
                 for (row, lane) in step.lanes.iter().enumerate() {
                     let slot = lane.request.slot as usize;
                     let destination = if indexing == RequestRow { slot } else { row };
-                    let mask = admissions[slot].as_ref().unwrap().grammar_mask.as_ref();
+                    let mask = admissions[slot].as_ref().unwrap().grammar.mask();
                     // Empty masks leave the row untouched, including its padding.
-                    if mask.is_some_and(Vec::is_empty) {
+                    if mask.is_some_and(<[i32]>::is_empty) {
                         continue;
                     }
                     for word in 0..words {
@@ -1815,7 +1806,11 @@ fn grammar_mask_cache_survives_alternating_graph_indexing() {
             step.draft_tokens = if kind == GraphKind::Speculative { 5 } else { 0 };
             step.packed_token_capacity = if kind == GraphKind::Speculative { 48 } else { 0 };
             for admission in admissions.iter_mut().flatten() {
-                admission.grammar_mask = (kind == GraphKind::Speculative).then(|| vec![0; words]);
+                admission.grammar = if kind == GraphKind::Speculative {
+                    AdmissionGrammar::Masked(vec![0; words])
+                } else {
+                    AdmissionGrammar::Disabled
+                };
             }
             pack_inputs(&mut inputs, &config, &scheduler, &step, &admissions).unwrap();
             for upload in inputs.uploads().into_iter().filter(|u| u.buffer == "sampling_grammar_mask") {
@@ -1878,9 +1873,9 @@ fn grammar_mask_cache_discards_unsubmitted_rows_after_pack_error() {
     let words = config.contract.vocabulary.div_ceil(32);
     step.lanes = [0, 7].map(|slot| step.lanes[slot].clone()).into();
     let mut inputs = Inputs::new(&config, &manifest).unwrap();
-    admissions[7].as_mut().unwrap().grammar_mask = Some(vec![0; words + 1]);
+    admissions[7].as_mut().unwrap().grammar = AdmissionGrammar::Masked(vec![0; words + 1]);
     assert!(pack_inputs(&mut inputs, &config, &scheduler, &step, &admissions).is_err());
-    admissions[7].as_mut().unwrap().grammar_mask = None;
+    admissions[7].as_mut().unwrap().grammar = AdmissionGrammar::Disabled;
     pack_inputs(&mut inputs, &config, &scheduler, &step, &admissions).unwrap();
     let uploaded: usize = inputs.uploads().iter().filter(|u| u.buffer == "sampling_grammar_mask").map(|u| u.bytes.len()).sum();
     assert_eq!(uploaded, 2 * words * 4, "the failed pack uploaded neither row");
@@ -1901,8 +1896,7 @@ fn grammar_enabled_unmasked_packs_enabled_with_cached_all_ones_mask_and_toggles_
     // all-ones mask and in-place mask toggling immediately enforces constraints.
     let h = step.lanes[0].request;
     let slot = h.slot as usize;
-    admissions[slot].as_mut().unwrap().grammar_mask = None;
-    admissions[slot].as_mut().unwrap().grammar_enabled = true;
+    admissions[slot].as_mut().unwrap().grammar = AdmissionGrammar::UnmaskedEnabled;
     let init = ScheduledStep {
         draft_tokens: 0,
         packed_token_capacity: 0,
@@ -1950,7 +1944,7 @@ fn grammar_enabled_unmasked_packs_enabled_with_cached_all_ones_mask_and_toggles_
 
     let mut constrained = vec![0i32; words];
     constrained[0] = 1 << 5;
-    admissions[slot].as_mut().unwrap().grammar_mask = Some(constrained);
+    admissions[slot].as_mut().unwrap().grammar = AdmissionGrammar::Masked(constrained);
     pack_inputs(&mut inputs, &config, &scheduler, &decode, &admissions).unwrap();
     let mask_upload = inputs
         .uploads()
@@ -1960,7 +1954,7 @@ fn grammar_enabled_unmasked_packs_enabled_with_cached_all_ones_mask_and_toggles_
     assert_eq!(i32::from_le_bytes(mask_upload.bytes[..4].try_into().unwrap()), 1 << 5);
 
     // Toggling back to unmasked reasoning re-uploads all-ones once and caches it again.
-    admissions[slot].as_mut().unwrap().grammar_mask = None;
+    admissions[slot].as_mut().unwrap().grammar = AdmissionGrammar::UnmaskedEnabled;
     pack_inputs(&mut inputs, &config, &scheduler, &decode, &admissions).unwrap();
     assert!(inputs
         .uploads()
@@ -2015,8 +2009,7 @@ fn prefill_compacts_execution_feature_indices_and_preserves_admission_metadata()
             vision_token_indices: canonical.clone(),
             ..Default::default()
         },
-        grammar_mask: None,
-        grammar_enabled: false,
+        grammar: AdmissionGrammar::Disabled,
         ignore_eos: false,
         prompt_logprobs: false,
     });
@@ -2113,7 +2106,7 @@ fn committed_generation_cursors_require_feedback_while_unused_prompt_positions_d
                 max_new_tokens: 64, prompt: vec![7; 64], data: PromptData {
                     positions: (0..64).map(|position| [position; 3]).collect(),
                     vision_token_indices: vec![-1; 64], ..Default::default()
-                }, grammar_mask: None, grammar_enabled: false, ignore_eos: true, prompt_logprobs: false });
+                }, grammar: AdmissionGrammar::Disabled, ignore_eos: true, prompt_logprobs: false });
             let mut timing = ExecutionTiming::default();
             timing.gpu_ns[0] = Some(1000);
             let mut sequence = 0;
@@ -2380,8 +2373,7 @@ fn prompt_lookahead_packing_distributes_budget_across_single_multi_and_mixed_lan
                 vision_token_indices: vec![-1; count],
                 ..Default::default()
             },
-            grammar_mask: None,
-            grammar_enabled: false,
+            grammar: AdmissionGrammar::Disabled,
             ignore_eos: false,
             prompt_logprobs: false,
         });
@@ -2607,8 +2599,7 @@ fn continuation_prompt_validation_permits_decoded_in_vocab_image_and_span_tokens
         max_new_tokens: 4,
         prompt: cont_tokens.clone(),
         data: cont_data.clone(),
-        grammar_mask: None,
-        grammar_enabled: false,
+        grammar: AdmissionGrammar::Disabled,
         ignore_eos: false,
         prompt_logprobs: false,
     };

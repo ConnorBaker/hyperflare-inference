@@ -21,7 +21,7 @@ use crate::{
     execution::{CompletionRecord, ExecutionManifest, GraphKind},
     scheduler::{SchedulerCapabilities, SchedulerLimits},
 };
-pub use admission::Admission;
+pub use admission::{Admission, AdmissionGrammar};
 pub use contract::PreparedContract;
 pub use inputs::{InputStep, pack_inputs};
 pub use packing::Inputs;

@@ -76,15 +76,26 @@ pub(super) struct FullChunkAffine {
     pub slope_per_pos_ns: f64,
 }
 
+fn clamp_nanos(value: f64) -> u64 {
+    if !value.is_finite() || value <= 1.0 {
+        1
+    } else if value >= u64::MAX as f64 {
+        u64::MAX
+    } else {
+        value.round() as u64
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 pub(super) struct PrefillPredictor {
     capacity: usize,
     constant_nanos: Option<u64>,
     theta: [f64; 3],
-    u_min: f64,
-    u_max: f64,
+    pos_u_min: f64,
+    pos_u_max: f64,
     t_at_umin: f64,
-    t_at_umax: f64,
+    pos_t_at_umax: f64,
+    has_zero_fill: bool,
     has_deep_context: bool,
 }
 
@@ -95,10 +106,11 @@ impl PrefillPredictor {
             capacity: capacity.max(1),
             constant_nanos: Some(nanos),
             theta: [nanos_f, 0.0, 0.0],
-            u_min: 1.0,
-            u_max: 1.0,
+            pos_u_min: 1.0,
+            pos_u_max: 1.0,
             t_at_umin: nanos_f,
-            t_at_umax: nanos_f,
+            pos_t_at_umax: nanos_f,
+            has_zero_fill: false,
             has_deep_context: false,
         }
     }
@@ -130,12 +142,11 @@ impl PrefillPredictor {
     }
 
     fn upward_extrapolation_floor(&self, u: f64) -> f64 {
-        if self.u_min > 0.0
-            && (self.u_max - self.u_min) < 0.15
-            && u > self.u_max
-            && self.u_max > 0.0
+        if self.pos_u_max > 0.0
+            && (self.pos_u_max - self.pos_u_min) < 0.15
+            && u > self.pos_u_max
         {
-            self.t_at_umax * (u / self.u_max).min(PREFILL_MAX_UPWARD_EXTRAPOLATION)
+            self.pos_t_at_umax * (u / self.pos_u_max).min(PREFILL_MAX_UPWARD_EXTRAPOLATION)
         } else {
             0.0
         }
@@ -174,34 +185,24 @@ impl PrefillPredictor {
             return nanos;
         }
         if work == 0 {
-            let base = if self.theta[0] > 0.0 && self.theta[0].is_finite() {
+            // Only trust NNLS intercept `theta[0]` when an actual zero-fill sample anchors it;
+            // barely sub-linear positive-fill pairs can otherwise fit a tiny positive intercept
+            // and collapse decode-only pricing toward 1 ns.
+            let base = if self.has_zero_fill && self.theta[0] > 0.0 && self.theta[0].is_finite() {
                 self.theta[0]
             } else {
                 self.t_at_umin
             };
-            return if !base.is_finite() || base <= 1.0 {
-                1
-            } else if base >= u64::MAX as f64 {
-                u64::MAX
-            } else {
-                base.round() as u64
-            };
+            return clamp_nanos(base);
         }
         let cap = self.capacity.max(1);
         let u = work.clamp(1, cap) as f64 / cap as f64;
         let h = u * (start_position as f64 / PREFILL_CTX_SCALE);
-        // Bounded constant-throughput upward guard when only a narrow fill regime has been
-        // observed (`u_max - u_min < 0.15`), preventing partial fills from discounting
+        // Bounded constant-throughput upward guard when only a narrow positive-fill regime has
+        // been observed (`pos_u_max - pos_u_min < 0.15`), preventing partial fills from discounting
         // full-chunk cost while avoiding uncapped post-TTL lockout on large capacities.
         let base = (self.theta[0] + self.theta[1] * u).max(self.upward_extrapolation_floor(u));
-        let pred = base + self.theta[2] * h;
-        if !pred.is_finite() || pred <= 1.0 {
-            1
-        } else if pred >= u64::MAX as f64 {
-            u64::MAX
-        } else {
-            pred.round() as u64
-        }
+        clamp_nanos(base + self.theta[2] * h)
     }
 }
 
@@ -345,11 +346,13 @@ impl PrefillCostModel {
         let mut pts = [(0.0f64, 0.0f64, 0.0f64); PREFILL_STRATA + 1];
         let mut n = 0usize;
         let mut u_min = f64::INFINITY;
-        let mut u_max = f64::NEG_INFINITY;
         let mut t_at_umin = 0.0f64;
         let mut h_at_umin = f64::INFINITY;
-        let mut t_at_umax = 0.0f64;
-        let mut h_at_umax = f64::INFINITY;
+        let mut pos_u_min = f64::INFINITY;
+        let mut pos_u_max = 0.0f64;
+        let mut pos_t_at_umax = 0.0f64;
+        let mut pos_h_at_umax = f64::INFINITY;
+        let mut has_zero_fill = false;
         let mut has_deep_context = false;
         let mut record_point = |t: f64, u: f64, h: f64| {
             pts[n] = (t, u, h);
@@ -359,16 +362,22 @@ impl PrefillCostModel {
                 t_at_umin = t;
                 h_at_umin = h;
             }
-            if u > u_max + 1e-12 || ((u - u_max).abs() <= 1e-12 && h < h_at_umax) {
-                u_max = u;
-                t_at_umax = t;
-                h_at_umax = h;
+            if u > 0.0 {
+                if u < pos_u_min - 1e-12 {
+                    pos_u_min = u;
+                }
+                if u > pos_u_max + 1e-12 || ((u - pos_u_max).abs() <= 1e-12 && h < pos_h_at_umax) {
+                    pos_u_max = u;
+                    pos_t_at_umax = t;
+                    pos_h_at_umax = h;
+                }
             }
         };
         if let Some((t, u, h)) = self.zero_fill.median()
             && t > 0.0
             && t.is_finite()
         {
+            has_zero_fill = true;
             record_point(t, u, h);
         }
         for (stratum_idx, bucket) in self.strata.iter().enumerate() {
@@ -401,7 +410,8 @@ impl PrefillCostModel {
                 }
             }
         }
-        let mut best_theta = [t_at_umax, 0.0, 0.0];
+        let fallback_t = if pos_u_max > 0.0 { pos_t_at_umax } else { t_at_umin };
+        let mut best_theta = [fallback_t, 0.0, 0.0];
         let mut best_sse = f64::INFINITY;
         let mut best_params = usize::MAX;
         for mask in 1u8..8u8 {
@@ -438,18 +448,21 @@ impl PrefillCostModel {
                 best_params = k;
             }
         }
+        let wide_or_full_positive =
+            pos_u_max == 0.0 || pos_u_max >= 1.0 - 1e-9 || (pos_u_max - pos_u_min) >= 0.15;
         let constant_nanos = (best_theta[1] == 0.0
             && best_theta[2] == 0.0
-            && (u_max >= 1.0 - 1e-9 || (u_max - u_min) >= 0.15))
-            .then_some(best_theta[0].round().clamp(1.0, u64::MAX as f64) as u64);
+            && wide_or_full_positive)
+            .then_some(clamp_nanos(best_theta[0]));
         PrefillPredictor {
             capacity: self.capacity,
             constant_nanos,
             theta: best_theta,
-            u_min,
-            u_max,
+            pos_u_min: if pos_u_max > 0.0 { pos_u_min } else { 0.0 },
+            pos_u_max,
             t_at_umin,
-            t_at_umax,
+            pos_t_at_umax,
+            has_zero_fill,
             has_deep_context,
         }
     }
@@ -585,6 +598,15 @@ fn prefill_kind_slot(kind: GraphKind) -> Option<usize> {
     }
 }
 
+#[derive(Clone, Copy)]
+struct MixedContextSlope {
+    batch: usize,
+    width: usize,
+    prefill: usize,
+    slope: f64,
+    observed_at_ns: u64,
+}
+
 #[derive(Default)]
 pub(super) struct ActionCosts {
     entries: Vec<(Key, Estimate)>,
@@ -595,9 +617,8 @@ pub(super) struct ActionCosts {
     /// sorted descending by `capacity` so unmeasured-at-deep-context smaller capacities can
     /// borrow KV-attention scaling from strictly larger fresh peers without extra lookups.
     prefill_context_slopes: [Vec<(usize, f64, u64)>; 3],
-    /// Measured `(batch, width, prefill_capacity, theta_2 / prefill_capacity, observed_at_ns)`
-    /// peers for `GraphKind::Mixed`, sorted descending by `prefill_capacity`.
-    mixed_context_slopes: Vec<(usize, usize, usize, f64, u64)>,
+    /// Measured peers for `GraphKind::Mixed`, sorted descending by `prefill`.
+    mixed_context_slopes: Vec<MixedContextSlope>,
     now_ns: u64,
     ttl_ns: u64,
 }
@@ -888,14 +909,14 @@ impl ActionCosts {
     ) -> Option<f64> {
         self.mixed_context_slopes
             .iter()
-            .find(|&&(peer_batch, peer_width, peer_prefill, slope, observed_at_ns)| {
-                peer_batch == batch
-                    && peer_width == width
-                    && peer_prefill > prefill
-                    && slope > 0.0
-                    && self.now_ns.saturating_sub(observed_at_ns) < self.ttl_ns
+            .find(|peer| {
+                peer.batch == batch
+                    && peer.width == width
+                    && peer.prefill > prefill
+                    && peer.slope > 0.0
+                    && self.now_ns.saturating_sub(peer.observed_at_ns) < self.ttl_ns
             })
-            .map(|&(_, _, _, slope, _)| slope * prefill.max(1) as f64)
+            .map(|peer| peer.slope * prefill.max(1) as f64)
     }
 
     fn refresh_prefill_context_slopes(&mut self) {
@@ -920,19 +941,20 @@ impl ActionCosts {
             {
                 self.prefill_context_slopes[slot].push((key.tokens, slope, estimate.observed_at_ns));
             } else if key.kind == GraphKind::Mixed && key.prefill > 0 {
-                self.mixed_context_slopes.push((
-                    key.batch,
-                    key.tokens,
-                    key.prefill,
+                self.mixed_context_slopes.push(MixedContextSlope {
+                    batch: key.batch,
+                    width: key.tokens,
+                    prefill: key.prefill,
                     slope,
-                    estimate.observed_at_ns,
-                ));
+                    observed_at_ns: estimate.observed_at_ns,
+                });
             }
         }
         for list in &mut self.prefill_context_slopes {
             list.sort_unstable_by(|a, b| b.0.cmp(&a.0));
         }
-        self.mixed_context_slopes.sort_unstable_by(|a, b| b.2.cmp(&a.2));
+        self.mixed_context_slopes
+            .sort_unstable_by(|a, b| b.prefill.cmp(&a.prefill));
     }
 
     fn refresh_packed_durations(&mut self) {
@@ -1851,8 +1873,27 @@ mod tests {
             "zero-intercept fit must not extrapolate work==0 below t_at_umin: {safe_zero}"
         );
 
-        // Post-TTL single narrow positive tail (no zero_fill) applies bounded 4x upward floor.
+        // Barely sub-linear positive-fill observations without a zero_fill sample fit a tiny
+        // positive theta[0]; predict(0, 0) must still return t_at_umin rather than collapsing to 1 ns.
         costs.advance_to(1_000_000_000 + 2 * ttl + 2, ttl);
+        costs.observe(&mixed_step(2, 1, 512, Some((128, 0))), make_test_timing(20_000_000));
+        costs.observe(&mixed_step(2, 1, 512, Some((512, 0))), make_test_timing(79_999_999));
+        let guarded_zero = costs.mixed_duration(2, 1, 512, 0, 0).unwrap();
+        assert_eq!(
+            guarded_zero, 20_000_000,
+            "barely sub-linear positive-fill points without zero_fill must not collapse work==0"
+        );
+
+        // Post-TTL zero_fill plus a single narrow positive tail (u=0.0625) must still apply
+        // the bounded 4x upward floor over positive-fill strata (64 ms vs 31 ms raw NNLS).
+        costs.advance_to(1_000_000_000 + 3 * ttl + 3, ttl);
+        costs.observe(&mixed_step(4, 1, 2048, None), make_test_timing(15_000_000));
+        costs.observe(&mixed_step(4, 1, 2048, Some((128, 0))), make_test_timing(16_000_000));
+        let guarded_with_zero = costs.mixed_duration(4, 1, 2048, 2048, 0).unwrap();
+        assert_eq!(guarded_with_zero, 64_000_000);
+
+        // Post-TTL single narrow positive tail (no zero_fill) applies bounded 4x upward floor.
+        costs.advance_to(1_000_000_000 + 4 * ttl + 4, ttl);
         costs.observe(&mixed_step(4, 1, 2048, Some((128, 0))), make_test_timing(20_000_000));
         let guarded = costs.mixed_duration(4, 1, 2048, 2048, 0).unwrap();
         assert_eq!(guarded, 80_000_000);

@@ -532,8 +532,8 @@ impl RankCodec {
     #[allow(clippy::too_many_arguments)]
     fn decode_pages_cpu_batch(
         &mut self,
-        items: &[(&PackedUnit, DecodeRoute, Vec<&[u8]>)],
-        batch_spans: &[(usize, Vec<DeviceSpan>)],
+        items: &[(&PackedUnit, DecodeRoute, &[&[u8]])],
+        batch_spans: &[(usize, &[DeviceSpan])],
         stream: &Stream,
         event: &Event,
         copy_gate: Option<&super::super::CopyEngineGate>,
@@ -589,7 +589,7 @@ impl RankCodec {
         u: &PackedUnit,
         mut route: DecodeRoute,
         chunks: &[&[u8]],
-        spans: Vec<DeviceSpan>,
+        spans: &[DeviceSpan],
         stream: &Stream,
         event: &Event,
         copy_gate: Option<&super::super::CopyEngineGate>,
@@ -610,7 +610,7 @@ impl RankCodec {
                     let res = guard.decode_to_device(
                         plan,
                         chunks,
-                        &spans,
+                        spans,
                         u.stored_crc,
                         u.original_crc,
                         stream,
@@ -683,20 +683,23 @@ impl RankCodec {
         };
 
         let mut pages = Vec::with_capacity(job.pages.len());
-        let mut routes = Vec::with_capacity(job.pages.len());
         for (i, (page, _)) in job.pages.iter().enumerate() {
             let index = first + i as u64;
             let spans = device_spans(geometry, layout, false, u64::from(page.0))?;
             let (u, representation, chunks) =
                 select_packet(window, false, index, rank, page_bytes)?;
             let route = self.decode_route(u, representation)?;
-            routes.push(route);
             pages.push((u, route, chunks, spans));
         }
 
         // Partition the window into maximal GPU-batched, CPU-batched, and singleton runs
         // so Literal or CPU-encoded pages never disable GPU batching for later pages.
-        for run in partition_restore_pages(&routes, gpu_batch_cap, cpu_batch_cap) {
+        for run in partition_restore_pages_by(
+            pages.len(),
+            |idx| pages[idx].1,
+            gpu_batch_cap,
+            cpu_batch_cap,
+        ) {
             match run.kind {
                 PageRunKind::GpuBatch => {
                     let slice = &pages[run.start..run.end];
@@ -727,20 +730,20 @@ impl RankCodec {
                     if let Some(elapsed) = gpu_elapsed {
                         stats.transform_ns += elapsed.as_nanos() as u64;
                     } else {
-                        // Background GPU capture currently holds the codec mutex: decode this
-                        // critical-path restore run on the bounded CPU pool instead of blocking.
+                        // Background GPU capture holds the codec mutex or a peer-copy graph
+                        // blocks CopyEngineGate: decode this run on CPU instead of blocking.
                         let mut off = 0usize;
                         while off < slice.len() {
                             let take = (slice.len() - off).min(cpu_batch_cap);
-                            let items: Vec<(&PackedUnit, DecodeRoute, Vec<&[u8]>)> = slice
+                            let items: Vec<(&PackedUnit, DecodeRoute, &[&[u8]])> = slice
                                 [off..off + take]
                                 .iter()
-                                .map(|(u, _, ch, _)| (*u, DecodeRoute::GpuOnCpu, ch.clone()))
+                                .map(|(u, _, ch, _)| (*u, DecodeRoute::GpuOnCpu, ch.as_slice()))
                                 .collect();
-                            let batch_spans: Vec<(usize, Vec<DeviceSpan>)> = slice[off..off + take]
+                            let batch_spans: Vec<(usize, &[DeviceSpan])> = slice[off..off + take]
                                 .iter()
                                 .enumerate()
-                                .map(|(s, (_, _, _, sp))| (s * page_bytes, sp.clone()))
+                                .map(|(s, (_, _, _, sp))| (s * page_bytes, sp.as_slice()))
                                 .collect();
                             self.decode_pages_cpu_batch(
                                 &items,
@@ -759,14 +762,14 @@ impl RankCodec {
                 PageRunKind::CpuBatch => {
                     let slice = &pages[run.start..run.end];
                     let run_stored: u64 = slice.iter().map(|(u, _, _, _)| u.stored_length).sum();
-                    let items: Vec<(&PackedUnit, DecodeRoute, Vec<&[u8]>)> = slice
+                    let items: Vec<(&PackedUnit, DecodeRoute, &[&[u8]])> = slice
                         .iter()
-                        .map(|(u, route, ch, _)| (*u, *route, ch.clone()))
+                        .map(|(u, route, ch, _)| (*u, *route, ch.as_slice()))
                         .collect();
-                    let batch_spans: Vec<(usize, Vec<DeviceSpan>)> = slice
+                    let batch_spans: Vec<(usize, &[DeviceSpan])> = slice
                         .iter()
                         .enumerate()
-                        .map(|(s, (_, _, _, sp))| (s * page_bytes, sp.clone()))
+                        .map(|(s, (_, _, _, sp))| (s * page_bytes, sp.as_slice()))
                         .collect();
                     self.decode_pages_cpu_batch(
                         &items,
@@ -787,7 +790,7 @@ impl RankCodec {
                         u,
                         *route,
                         chunks,
-                        spans.clone(),
+                        spans,
                         stream,
                         event,
                         copy_gate,
@@ -808,7 +811,7 @@ impl RankCodec {
                 u,
                 route,
                 &chunks,
-                spans,
+                &spans,
                 stream,
                 event,
                 copy_gate,
@@ -834,8 +837,9 @@ struct PageRun {
     end: usize,
 }
 
-fn partition_restore_pages(
-    routes: &[DecodeRoute],
+fn partition_restore_pages_by(
+    len: usize,
+    route_at: impl Fn(usize) -> DecodeRoute,
     gpu_batch_cap: usize,
     cpu_batch_cap: usize,
 ) -> Vec<PageRun> {
@@ -843,12 +847,12 @@ fn partition_restore_pages(
     let cpu_cap = cpu_batch_cap.max(1);
     let mut runs = Vec::new();
     let mut i = 0;
-    while i < routes.len() {
-        let is_gpu = routes[i] == DecodeRoute::GpuOnDevice;
+    while i < len {
+        let is_gpu = route_at(i) == DecodeRoute::GpuOnDevice;
         let cap = if is_gpu { gpu_cap } else { cpu_cap };
         let mut j = i;
-        while j < routes.len()
-            && (routes[j] == DecodeRoute::GpuOnDevice) == is_gpu
+        while j < len
+            && (route_at(j) == DecodeRoute::GpuOnDevice) == is_gpu
             && j - i < cap
         {
             j += 1;
@@ -873,8 +877,7 @@ fn partition_restore_pages(
 }
 
 /// Acquires `CopyEngineGate::enter_offload_batch` before locking the GPU codec mutex so
-/// background capture threads waiting on active peer-copy graphs never hold the codec mutex
-/// and all GPU codec callers share one lock order.
+/// background capture threads waiting on active peer-copy graphs never hold the codec mutex.
 fn with_gpu_codec_locked<T, R>(
     copy_gate: Option<&super::super::CopyEngineGate>,
     codec: &Mutex<T>,
@@ -885,16 +888,20 @@ fn with_gpu_codec_locked<T, R>(
     f(&mut guard)
 }
 
-/// Acquires `CopyEngineGate::enter_offload_batch` before `try_lock` on the GPU codec mutex.
-/// Returns `None` when another thread currently holds the codec mutex, releasing the gate
-/// immediately so foreground restores can fall back to CPU decoding without blocking.
+/// Non-blockingly acquires the GPU codec mutex and an immediate `CopyEngineGate` offload
+/// batch lease. Returns `None` without waiting or consuming a gate wave token when another
+/// thread holds the codec mutex or a peer-copy graph blocks the gate, allowing foreground
+/// restores to fall back immediately to CPU decoding without deadlock.
 fn try_with_gpu_codec_locked<T, R>(
     copy_gate: Option<&super::super::CopyEngineGate>,
     codec: &Mutex<T>,
     f: impl FnOnce(&mut T) -> Result<R>,
 ) -> Option<Result<R>> {
-    let _ce = copy_gate.map(super::super::CopyEngineGate::enter_offload_batch);
     let mut guard = codec.try_lock().ok()?;
+    let _ce = match copy_gate {
+        Some(gate) => Some(gate.try_enter_offload_batch()?),
+        None => None,
+    };
     Some(f(&mut guard))
 }
 
@@ -1052,12 +1059,12 @@ fn zero_span_gaps(buf: &mut [u8], spans: &[DeviceSpan]) {
     buf.fill(0);
 }
 
-fn copy_spans_batch(
+fn copy_spans_batch<S: AsRef<[DeviceSpan]>>(
     stream: &Stream,
     event: &Event,
     copy_gate: Option<&super::super::CopyEngineGate>,
     direction: Direction,
-    batch: &[(usize, Vec<DeviceSpan>)],
+    batch: &[(usize, S)],
     host: u64,
 ) -> Result<()> {
     let mut copies = GatedCopies::new(stream, event, copy_gate);
@@ -1084,7 +1091,7 @@ fn copy_spans_batch(
     };
     for (slot_start, spans) in batch {
         let base = host + *slot_start as u64;
-        for p in spans {
+        for p in spans.as_ref() {
             for start in (0..p.length).step_by(BATCH_BYTES) {
                 let n = (p.length - start).min(BATCH_BYTES);
                 if !lens.is_empty() && (lens.len() >= BATCH_ENTRIES || queued + n > BATCH_BYTES) {
@@ -1612,6 +1619,10 @@ mod tests {
         use DecodeRoute::*;
         use PageRunKind::*;
 
+        let partition_restore_pages = |routes: &[DecodeRoute], gpu_cap: usize, cpu_cap: usize| {
+            partition_restore_pages_by(routes.len(), |i| routes[i], gpu_cap, cpu_cap)
+        };
+
         // Leading Literal page must not abort GPU batching for trailing GpuOnDevice pages.
         let runs = partition_restore_pages(
             &[Literal, GpuOnDevice, GpuOnDevice, GpuOnDevice, GpuOnDevice],
@@ -1716,13 +1727,28 @@ mod tests {
             "background capture blocked on CopyEngineGate must not hold gpu.codec mutex"
         );
 
+        // While PeerGraphGuard is held, foreground try_with_gpu_codec_locked must return None
+        // immediately (without blocking on CopyEngineGate) so CPU decode runs in parallel.
+        let try_start = Instant::now();
+        assert!(
+            try_with_gpu_codec_locked(Some(&gate), &codec_mutex, |count| {
+                *count += 1;
+                Ok(())
+            })
+            .is_none(),
+            "foreground try_with_gpu_codec_locked must fall back immediately while peer graph holds gate"
+        );
+        assert!(
+            try_start.elapsed() < Duration::from_millis(50),
+            "try_with_gpu_codec_locked blocked behind PeerGraphGuard"
+        );
+
         drop(peer_guard);
         capture.join().unwrap();
         assert!(finished.load(Ordering::Acquire));
         assert_eq!(*codec_mutex.lock().unwrap(), 1);
 
-        // Foreground try-lock acquires the gate, returns None without blocking when the mutex is
-        // held, and immediately releases CopyEngineGate so a peer-copy graph can enter.
+        // Contended codec.try_lock() returns None without blocking or touching CopyEngineGate.
         let held = codec_mutex.lock().unwrap();
         assert!(
             try_with_gpu_codec_locked(Some(&gate), &codec_mutex, |count| {

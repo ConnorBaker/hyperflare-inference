@@ -472,13 +472,16 @@ starting tokens), plus a zero-fill bucket for decode-only `MIXED` executions
 Predictions fit a three-parameter nonnegative linear model
 `theta_0 + theta_1 * u + theta_2 * u * (start_position / 4096)` by exact
 relative-error-weighted nonnegative least squares over populated stratum
-medians; when only a narrow positive fill regime (`u_min > 0`, spread `< 0.15`)
-has been observed, queries above `u_max` apply a bounded constant-throughput
-upward floor `t_at_umax * min(u / u_max, 4)` to the base term (before adding
+medians; when only a narrow positive-fill regime (`pos_u_max > 0`,
+`pos_u_max - pos_u_min < 0.15` across positive-fill strata) has been observed,
+queries above `pos_u_max` apply a bounded constant-throughput upward floor
+`pos_t_at_umax * min(u / pos_u_max, 4)` to the base term (before adding
 `theta_2 * h`) so partial fills cannot discount full-chunk cost estimates or
-lock out a large capacity after TTL reset. Decode-only `MIXED` queries
-(`work == 0`) use `theta_0` when positive and fall back to the lowest-fill
-observed median when nonnegative least squares clamps `theta_0` to zero. When a
+lock out a large capacity after TTL reset, even after zero-fill `MIXED` samples
+have been recorded. Decode-only `MIXED` queries (`work == 0`) use `theta_0`
+only when a `zero_fill` sample anchors it and `theta_0 > 0`, falling back to
+the lowest-fill observed median (`t_at_umin`) otherwise so positive-fill-only
+fits never extrapolate decode-only latency toward zero. When a
 smaller prefill capacity has no deep-context observations
 (`start_position >= 4096`), it borrows the per-token KV-context slope
 `theta_2 / peer_capacity` from the largest fresh strictly larger peer of the
