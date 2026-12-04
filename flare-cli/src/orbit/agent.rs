@@ -2223,12 +2223,11 @@ fn run(agent: &Arc<Agent>, request: &Value) -> Result<Arc<Group>, Failure> {
                 grant.rendezvous.clone()
             });
     }
-    if usize::from(grant.roce_ring)
-        + usize::from(grant.roce_chain)
-        + usize::from(grant.roce_ring_proxy)
-        > 1
-    {
-        return Err("grant selects more than one of ring, chain, or ring-proxy".into());
+    if grant.roce_ring && grant.roce_chain {
+        return Err("grant selects both ring and chain".into());
+    }
+    if grant.roce_proxy && !grant.roce_ring && !grant.roce_chain {
+        return Err("grant proxy mode requires ring or chain".into());
     }
     let strip_tp = grant.core.tensor_parallel.is_some();
     let mut skip_next = false;
@@ -2237,7 +2236,7 @@ fn run(agent: &Arc<Agent>, request: &Value) -> Result<Arc<Group>, Failure> {
             skip_next = false;
             continue;
         }
-        if arg == "--roce-ring" || arg == "--roce-chain" || arg == "--roce-ring-proxy" {
+        if arg == "--roce-ring" || arg == "--roce-chain" || arg == "--roce-proxy" {
             continue;
         }
         if strip_tp {
@@ -2263,8 +2262,8 @@ fn run(agent: &Arc<Agent>, request: &Value) -> Result<Arc<Group>, Failure> {
     if grant.roce_chain {
         command.arg("--roce-chain");
     }
-    if grant.roce_ring_proxy {
-        command.arg("--roce-ring-proxy");
+    if grant.roce_proxy {
+        command.arg("--roce-proxy");
     }
     // The controller accepted the publisher at its own terminal; the rank still verifies the
     // core and matches the exact key and namespace before loading.
@@ -3068,7 +3067,7 @@ pub mod tests {
                 roce_ring: false,
                 transfer_fabric: None,
                 roce_chain: false,
-                roce_ring_proxy: false,
+                roce_proxy: false,
                 single_host: false,
                 issued: now(),
                 expires: now() + 60,
@@ -3655,7 +3654,7 @@ pub mod tests {
                 roce_ring: false,
                 transfer_fabric: None,
                 roce_chain: false,
-                roce_ring_proxy: false,
+                roce_proxy: false,
                 single_host: false,
                 issued: now(),
                 expires: now() + 60,
@@ -4108,7 +4107,7 @@ pub mod tests {
                 roce_ring: false,
                 transfer_fabric: None,
                 roce_chain: false,
-                roce_ring_proxy: false,
+                roce_proxy: false,
                 single_host: false,
                 issued: now(),
                 expires: now() + 60,
@@ -4211,7 +4210,7 @@ pub mod tests {
                 rank_zero: vec![],
                 roce_ring: ring,
                 roce_chain: false,
-                roce_ring_proxy: false,
+                roce_proxy: false,
                 transfer_fabric: Some(fabric::plan(&nodes, &records, ring, false, false, false).unwrap()),
                 single_host: false,
                 issued: now(),
@@ -4414,7 +4413,7 @@ pub mod tests {
                 roce_ring: false,
                 transfer_fabric: None,
                 roce_chain: false,
-                roce_ring_proxy: false,
+                roce_proxy: false,
                 single_host: false,
                 issued: now(),
                 expires: now() + 60,
@@ -4627,7 +4626,7 @@ pub mod tests {
                 roce_ring: false,
                 transfer_fabric: None,
                 roce_chain: false,
-                roce_ring_proxy: false,
+                roce_proxy: false,
                 single_host: false,
                 issued: now().saturating_sub(120),
                 expires: now().saturating_sub(1),
@@ -4728,7 +4727,7 @@ pub mod tests {
                 rank_zero: vec![],
                 roce_ring: false,
                 roce_chain: true,
-                roce_ring_proxy: false,
+                roce_proxy: false,
                 transfer_fabric: None,
                 single_host: false,
                 issued: now(),
@@ -5198,7 +5197,7 @@ pub mod tests {
                     transfer_fabric: None,
                     single_host: true,
                     roce_chain: false,
-                roce_ring_proxy: false,
+                roce_proxy: false,
                     issued: now(),
                     expires: now() + 60,
                 },
@@ -5360,7 +5359,7 @@ pub mod tests {
                 transfer_fabric: None,
                 single_host: false,
                 roce_chain: false,
-                roce_ring_proxy: false,
+                roce_proxy: false,
                 issued: now(),
                 expires: now() + 60,
             },
