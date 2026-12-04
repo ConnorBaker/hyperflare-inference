@@ -225,3 +225,28 @@ def test_device_request_state_vocab_ids_records_numeric_tensor():
     assert numeric.ranges() == [(ids.data_ptr(), ids.data_ptr() + ids.nbytes)]
     assert ids.dtype == torch.int64
     assert torch.equal(ids, torch.arange(16, dtype=torch.int64))
+
+
+def test_warmup_pool_reuses_one_core_allocator_pool(monkeypatch):
+    from types import SimpleNamespace
+
+    created = []
+
+    class FakeMemPool:
+        def __init__(self, allocator):
+            self.allocator = allocator
+            self.id = (0, 99 + len(created))
+            created.append(self)
+
+    sentinel_alloc = object()
+    storage = CoreStorage.__new__(CoreStorage)
+    storage._allocator = SimpleNamespace(allocator=lambda: sentinel_alloc)
+    storage._preparation_pools = set()
+    monkeypatch.setattr(torch.cuda, "MemPool", FakeMemPool)
+
+    first = storage.warmup_pool()
+    second = storage.warmup_pool()
+    assert first is second
+    assert len(created) == 1
+    assert first.allocator is sentinel_alloc
+    assert first.id in storage._preparation_pools
