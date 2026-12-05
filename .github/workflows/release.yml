@@ -212,6 +212,8 @@ jobs:
           }
           & $cli agent
           if ($LASTEXITCODE -eq 0) { throw 'flare.exe accepted unsupported multi-host serving.' }
+          # Reset the native exit code so GitHub Actions' PowerShell step epilogue does not fail on the expected rejection.
+          $global:LASTEXITCODE = 0
           # Launch the desktop client from a directory that holds only flare-app.exe.
           $launch = Join-Path $env:RUNNER_TEMP 'flare-launch'
           New-Item -ItemType Directory -Path $launch | Out-Null
