@@ -52,6 +52,41 @@ For native Windows development and serving prebuilt model cores, follow
 See the [CLI guide](docs/cli-design.md) for configuration and the
 [core design](docs/core-design.md) for the architectural reasoning.
 
+## Quickstart with Nix
+
+The flake builds the native `flare` CLI on aarch64 and x86-64 Linux.
+Serving a prepared core uses the host NVIDIA driver. Ignition and its
+CUDA toolkit are separate model preparation inputs.
+
+```sh
+nix run .#flare -- --help
+nix build .#flare
+```
+
+On a DGX Spark, use the serving app to start the prebuilt GB10 core for
+Qwen3.8 Flash-Next.
+
+```sh
+nix run .#serve-fp4-local
+curl --fail http://127.0.0.1:18080/v1/models
+```
+
+Run the query in a second terminal after the server starts. The serving app
+binds to loopback, uses GPU 0, and keeps the n-gram table on disk. The Nix
+apps use `nixglhost` when available to locate the host driver on non-NixOS
+systems.
+Options after `--` go to `flare run`. For example, use `--port 18081` when
+another server is already on port 18080.
+
+Flare downloads and caches the [GB10 core] on first use. If Hugging Face
+requires authentication, accept the repository terms and sign in with
+`hf auth login` or supply the account token with `--token-file PATH`.
+Flare's [publisher verification] applies during download and startup. To
+serve a different prepared core, run `nix run .#flare -- run /path/to/core`.
+
+[GB10 core]: https://huggingface.co/local-inference-lab/Qwen3.8-Flash-Next-FLARE/tree/gb10
+[publisher verification]: docs/signing.md
+
 ## Licensing and contributions
 
 Hyperflare's project code is licensed under [Apache 2.0](LICENSE). Contributions
