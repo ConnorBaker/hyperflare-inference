@@ -2084,6 +2084,25 @@ mod tests {
             .id()
     }
 
+    #[test]
+    fn admission_recomputes_a_prefix_when_its_snapshot_displaces_the_prompt() {
+        use crate::cache::RetentionRole;
+        use super::super::tests::{scheduler, spec};
+
+        let mut s = scheduler(1, 16, 1);
+        s.share_snapshot_pages(&[8..16]).unwrap();
+        let request = spec(640, 1);
+        let history = s.plan_admission(&request).unwrap().history;
+        s.reserve_snapshot_id(SnapshotId(0));
+        publish_at(&mut s, &history, None, 13, Vec::new(), SnapshotId(0),
+                   RetentionRole::Message, 1);
+        assert_eq!(s.plan_admission(&request).unwrap().resident_tokens(), 13);
+
+        let handle = s.admit(request).unwrap();
+        assert_eq!(s.request(handle).unwrap().consumed_tokens, 0);
+        assert_eq!(s.stats().snapshot_backing_pages, 0);
+    }
+
     fn history_fill(token: u32, len: usize) -> PrefixHistory {
         let mut history = PrefixHistory::new([9; 32]);
         history.append(&vec![token; len], &[]).unwrap();
