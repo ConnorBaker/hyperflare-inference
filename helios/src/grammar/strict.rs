@@ -3873,6 +3873,8 @@ mod tests {
             kind: ToolParserKind::TmlJson,
             wrapping_newlines: 0,
             tag_separator: String::new(),
+            open: String::new(),
+            close: String::new(),
         });
         let mut cfg = OutputConfig {
             syntax: syn,
