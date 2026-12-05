@@ -1,10 +1,25 @@
 {
   description = "Hyperflare native inference server";
 
-  inputs.nixpkgs.url = "github:NixOS/nixpkgs/master";
+  inputs = {
+    nixpkgs.url = "github:NixOS/nixpkgs/master";
+    recipes = {
+      url = "github:local-inference-lab/hyperflare-recipes/a4b285e7c878d2ba83fa73706664473879db5869";
+      flake = false;
+    };
+    flashinfer = {
+      url = "git+https://github.com/local-inference-lab/flashinfer.git?rev=d7013292938f0a2c4276254346e11776106613b3&submodules=1";
+      flake = false;
+    };
+  };
 
   outputs =
-    { nixpkgs, ... }:
+    {
+      nixpkgs,
+      recipes,
+      flashinfer,
+      ...
+    }:
     let
       forLinux = nixpkgs.lib.genAttrs [
         "aarch64-linux"
@@ -108,19 +123,44 @@
             meta.description = program.meta.description;
           };
           sparkOnly = lib.optionalAttrs pkgs.stdenv.hostPlatform.isAarch64;
+          ignition = import ./nix/ignition.nix {
+            inherit
+              nixpkgs
+              system
+              recipes
+              flashinfer
+              ;
+            src = lib.fileset.toSource {
+              root = ./.;
+              fileset = lib.fileset.unions [
+                ./pyproject.toml
+                ./LICENSE
+                ./NOTICE
+                ./ignition
+                ./heliopause
+                ./helios
+                ./selene
+                ./selene-manager
+                ./eos
+              ];
+            };
+          };
         in
         {
           packages = {
             default = flare;
             inherit flare;
           }
-          // sparkOnly { inherit serve-fp4-local; };
+          // sparkOnly { inherit serve-fp4-local ignition; };
 
           apps = {
             default = mkApp flare-app;
             flare = mkApp flare-app;
           }
-          // sparkOnly { serve-fp4-local = mkApp serve-fp4-local; };
+          // sparkOnly {
+            ignition = mkApp ignition;
+            serve-fp4-local = mkApp serve-fp4-local;
+          };
         }
       );
     in
