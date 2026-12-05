@@ -214,7 +214,8 @@ def capture_forwards(functions, signatures, *, session, device, stream, pool,
     _seed_library_device_caches(device, warmup_storage=warmup_storage)
     with ExitStack() as capture_scope:
         if compile_decoder:
-            cache = ForwardCache(namespace=session.namespace.to_dict(), device=device, root=cache_root,
+            forward_ns = getattr(session, "forward_namespace", None) or session.namespace
+            cache = ForwardCache(namespace=forward_ns.to_dict(), device=device, root=cache_root,
                                  headroom_bytes=getattr(session, "headroom_bytes", 0),
                                  options=compile_options,
                                  compile_workers=getattr(session, "requested_compile_workers", None),
@@ -286,11 +287,23 @@ def capture_forwards(functions, signatures, *, session, device, stream, pool,
                     probe_buf.zero_()
                 del probe_graph, probe_buf
         ordered_names = _capture_order(names, compiled, coordinator)
+        has_staged = any(getattr(fwd, "carry_allocation_bytes", 0) > 0 for fwd in compiled.values())
+        prime_work = (
+            max((max(getattr(fwd, "capture_allocation_sizes", ()), default=0) for fwd in compiled.values()), default=0)
+            if has_staged
+            else 0
+        )
+        prime_carry = (
+            max((getattr(fwd, "carry_allocation_bytes", 0) for fwd in compiled.values()), default=0)
+            if has_staged
+            else 0
+        )
+        pool_primed = not (prime_work >= (32 << 20) and prime_carry > 0)
         retired = False
         with phase(progress, label, total=len(names)) as stage:
             for name in ordered_names:
                 function = compiled.get(name, functions[name])
-                if isinstance(function, DeferredCompiledForward):
+                if hasattr(function, "materialize_for_capture"):
                     if before_run is not None:
                         warm.wait_stream(stream)
                         with torch.cuda.stream(warm):
@@ -324,6 +337,16 @@ def capture_forwards(functions, signatures, *, session, device, stream, pool,
                         stream.wait_stream(warm)
                     with _track_capture_min_compute_sms() as sm_tracker:
                         with communication, session.capture(), torch.cuda.graph(graph, pool=pool, stream=stream):
+                            if not pool_primed:
+                                # Prime the shared graph pool with separate work, carry, and 32 MiB
+                                # stream-workspace segments so ascending stage pools reuse one work
+                                # segment and neither persistent carry tensors nor cuBLAS workspace
+                                # splits it.
+                                _work = torch.empty((prime_work,), dtype=torch.uint8, device=device)
+                                _carry = torch.empty((prime_carry,), dtype=torch.uint8, device=device)
+                                _aux = torch.empty((32 << 20,), dtype=torch.uint8, device=device)
+                                del _work, _carry, _aux
+                                pool_primed = True
                             function()
                     min_compute_sms = int(sm_tracker.get("min_compute_sms", 0))
                     if exporting:
