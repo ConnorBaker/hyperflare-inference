@@ -265,6 +265,8 @@ pub struct LiveRequest {
     growable_output: bool,
     /// Finishing to free its pages; the runtime readmits its history instead of completing it.
     preempted: bool,
+    /// Waiting for an in-flight frame to drain before transitioning to a checkpoint-preserving park.
+    paused_for_park: bool,
     admission_order: u64,
     core_parameters: crate::model::CoreParameters,
 }
@@ -272,6 +274,18 @@ pub struct LiveRequest {
 impl LiveRequest {
     pub fn core_parameters(&self) -> &crate::model::CoreParameters {
         &self.core_parameters
+    }
+
+    pub fn pending(&self) -> usize {
+        self.pending
+    }
+
+    pub fn deferred_prefill(&self) -> bool {
+        self.deferred_prefill
+    }
+
+    pub fn paused_for_park(&self) -> bool {
+        self.paused_for_park
     }
 
     pub fn checkpoint_accounting(&self) -> CheckpointAccounting {
@@ -1428,6 +1442,7 @@ impl RequestScheduler {
             .any(|request| {
                 request.phase == RequestPhase::Decode
                     && !request.preempted
+                    && !request.paused_for_park
                     && !self.fits_next_rounds(request)
             })
     }
@@ -1443,6 +1458,7 @@ impl RequestScheduler {
                 Some(request)
                     if request.growable_output
                         && !request.preempted
+                        && !request.paused_for_park
                         && request.phase == RequestPhase::Decode =>
                 {
                     self.pages_through(request, request.scheduled_consumed + ahead)
@@ -1524,6 +1540,7 @@ impl RequestScheduler {
             .filter(|request| {
                 request.growable_output
                     && !request.preempted
+                    && !request.paused_for_park
                     && request.phase == RequestPhase::Decode
                     && request.pending == 0
             })
@@ -1910,6 +1927,7 @@ impl RequestScheduler {
             prefill_spans: Vec::new(),
             growable_output: spec.growable_output,
             preempted: false,
+            paused_for_park: false,
             admission_order: self.admissions,
             core_parameters,
         });
@@ -3226,6 +3244,70 @@ impl RequestScheduler {
         }
         self.retired = waiting;
         Ok(())
+    }
+
+    /// Toggles device-side grammar enforcement for an active request with no pending GPU work.
+    pub fn set_grammar_constrained(
+        &mut self,
+        handle: RequestHandle,
+        constrained: bool,
+    ) -> Result<()> {
+        let request = self.request(handle)?;
+        if request.pending != 0
+            || matches!(request.phase, RequestPhase::Inbound | RequestPhase::Finishing)
+            || (request.phase == RequestPhase::Snapshot && request.boundary_capture.is_none())
+        {
+            return Err(
+                "grammar constraint mode requires a live request with no pending GPU work".into(),
+            );
+        }
+        self.request_mut(handle)?.grammar_constrained = constrained;
+        Ok(())
+    }
+
+    /// Pauses a request with pending GPU work from receiving additional steps while its
+    /// in-flight frame drains for a checkpoint-preserving park.
+    pub fn pause_for_park(&mut self, handle: RequestHandle) -> Result<()> {
+        let request = self.request(handle)?;
+        if request.pending == 0
+            || matches!(request.phase, RequestPhase::Inbound | RequestPhase::Finishing)
+        {
+            return Err("pausing for park requires an active request with pending GPU work".into());
+        }
+        self.request_mut(handle)?.paused_for_park = true;
+        Ok(())
+    }
+
+    /// Transitions a live request with no pending GPU work to terminal checkpoint publication
+    /// so the runtime can park and readmit it without discarding KV or recurrent state.
+    pub fn finish_for_park(&mut self, handle: RequestHandle) -> Result<()> {
+        let request = self.request(handle)?;
+        if request.pending != 0 || request.phase == RequestPhase::Inbound {
+            return Err(
+                "finishing for park requires a live request with no pending GPU work".into(),
+            );
+        }
+        if let Some(capture) = request.boundary_capture
+            && matches!(capture.kind, BoundaryKind::ConditionedWindow)
+        {
+            return Err("cannot park during a conditioned-window boundary capture".into());
+        }
+        let now_ns = self.now_ns;
+        let phase = request.phase;
+        let has_boundary = request.boundary_capture.is_some();
+        let has_terminal = request.terminal_snapshot.is_some();
+        self.request_mut(handle)?.paused_for_park = false;
+        match phase {
+            RequestPhase::Finishing => Ok(()),
+            RequestPhase::Snapshot if has_boundary => {
+                let request = self.request_mut(handle)?;
+                request.boundary_capture.as_mut().unwrap().resume = RequestPhase::Finishing;
+                request.accounting.terminal_since_ns.get_or_insert(now_ns);
+                Ok(())
+            }
+            RequestPhase::Snapshot if has_terminal => Ok(()),
+            _ => self.finish_early(handle, false),
+        }
     }
 
     /// Cancels scheduling immediately; resources remain reserved through last GPU use.

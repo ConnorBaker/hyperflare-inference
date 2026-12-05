@@ -502,14 +502,17 @@ impl Incoming {
             })
     }
 
-    fn spec(&self) -> RequestSpec {
+    fn spec(&self, speculative: bool) -> RequestSpec {
         RequestSpec {
             message_boundaries: self.prompt.message_boundaries.clone(),
             prompt: self.prompt.tokens.clone(),
             conditioning: self.prompt.conditioning.clone(),
             max_new_tokens: self.prompt.max_new_tokens,
+            // Non-speculative models gain no multi-token verification from unmasked
+            // reasoning; disabling two-frame pipelining avoids in-flight overshoot at
+            // `</think>` and lets the grammar mask toggle in place without parking.
             grammar_constrained: self.prompt.grammar.is_some()
-                && !self.speculative_grammar_reasoning(),
+                && (!speculative || !self.speculative_grammar_reasoning()),
             prompt_logprobs: self.prompt_scored < self.prompt_score_end,
             growable_output: true,
             preserve_message_anchor: self.prompt.preserve_message_anchor,
@@ -681,6 +684,72 @@ impl Incoming {
     }
 }
 
+struct GrammarPark {
+    exact_len: usize,
+    emitted: u32,
+    remaining: u32,
+    speculative_reasoning: bool,
+    drop_reasoning: bool,
+}
+
+enum GrammarTransitionAction {
+    ToggleInPlace,
+    CheckpointPark { pause_for_drain: bool },
+    Rollback,
+}
+
+fn decide_grammar_transition(
+    live: &crate::scheduler::LiveRequest,
+    skipped: u32,
+    extra: u32,
+    can_toggle_in_place: bool,
+) -> GrammarTransitionAction {
+    let can_toggle_live = skipped == 0
+        && live.pending() == 0
+        && extra == 0
+        && live.error_code.is_none()
+        && can_toggle_in_place
+        && !matches!(live.phase, RequestPhase::Inbound | RequestPhase::Finishing)
+        && !(live.phase == RequestPhase::Snapshot && live.terminal_snapshot.is_some());
+    if can_toggle_live {
+        GrammarTransitionAction::ToggleInPlace
+    } else if skipped == 0 && live.error_code.is_none() && !live.deferred_prefill() {
+        GrammarTransitionAction::CheckpointPark {
+            pause_for_drain: live.pending() > 0,
+        }
+    } else {
+        GrammarTransitionAction::Rollback
+    }
+}
+
+fn sampling_graphs_bind_grammar_enabled(config: &ModelConfig) -> bool {
+    use crate::model::contract::{GraphOperation, ValueSource};
+
+    let mut saw_sampling = false;
+    for graph in &config.contract.graphs {
+        if matches!(
+            graph.kind,
+            GraphOperation::Prefill
+                | GraphOperation::TerminalPrefill
+                | GraphOperation::ScoredPrefill
+                | GraphOperation::Decode
+                | GraphOperation::Speculative
+                | GraphOperation::Mixed
+                | GraphOperation::Resume
+        ) {
+            saw_sampling = true;
+            if !graph
+                .inputs
+                .iter()
+                .any(|binding| binding.source == ValueSource::GrammarEnabled)
+            {
+                return false;
+            }
+        }
+    }
+    saw_sampling
+}
+
 struct Active<'a> {
     request: RequestHandle,
     incoming: Incoming,
@@ -695,6 +764,7 @@ struct Active<'a> {
     held_logprobs: VecDeque<Option<crate::execution::TokenLogprobs>>,
     // The client decoder runs on another thread; the worker needs reasoning state at the cut.
     reasoning: Option<super::output::Decoder<'a, crate::output::OutputPipeline>>,
+    pending_grammar_park: Option<GrammarPark>,
 }
 
 /// Output accounting retained across admissions.
@@ -1469,6 +1539,7 @@ struct Worker<'a> {
     image_preparation: Option<ImagePreparation>,
     preparing_image: Option<RequestHandle>,
     image_preparation_cursor: usize,
+    can_toggle_grammar_in_place: bool,
 }
 
 fn close_store(store: Option<Box<dyn flare_selene::HostStore>>, shutdown: &mut Shutdown) {
@@ -1527,6 +1598,8 @@ impl<'a> Worker<'a> {
             image_preparation: None,
             preparing_image: None,
             image_preparation_cursor: 0,
+            can_toggle_grammar_in_place: config.speculative_widths.is_empty()
+                || sampling_graphs_bind_grammar_enabled(config),
         }
     }
 
@@ -1745,9 +1818,13 @@ impl<'a> Worker<'a> {
             {
                 let active = self.clear_active_slot(slot).unwrap();
                 let live = self.scheduler.request(active.request)?;
+                let generated = active
+                    .pending_grammar_park
+                    .as_ref()
+                    .map_or(live.generated_tokens, |park| park.emitted);
                 active.incoming.finish_cancelled(Carried {
                     prompt_tokens: Some(active.carried.prompt_tokens.unwrap_or(live.prompt_tokens)),
-                    generated_tokens: active.carried.generated_tokens + live.generated_tokens,
+                    generated_tokens: active.carried.generated_tokens + generated,
                     reused_prompt_tokens: Some(active.carried.reused_prompt_tokens.unwrap_or(live.reused_prompt_tokens())),
                     ..active.carried
                 });
@@ -1823,8 +1900,15 @@ impl<'a> Worker<'a> {
                 matches!(ticket.state(), flare_selene::pool::LookupState::Pending)
             });
             let checkpoint_accounting = parked.as_ref().map(|parked| parked.checkpoint_accounting.clone());
-            let spec = incoming.spec();
-            let grammar_constrained = spec.grammar_constrained;
+            let speculative = !self.config.speculative_widths.is_empty();
+            let spec = incoming.spec(speculative);
+            let unmasked_reasoning = incoming.speculative_grammar_reasoning();
+            let grammar_mask_active = incoming.prompt.grammar.is_some() && !unmasked_reasoning;
+            // Non-speculative cores do not gate verification width on `grammar_enabled`, so
+            // initializing `grammar_enabled = 1` with a cached all-ones mask allows in-place
+            // mask toggling at `</think>` and reasoning re-entry without re-running `Restore`.
+            let device_grammar_enabled =
+                incoming.prompt.grammar.is_some() && (!unmasked_reasoning || !speculative);
             self.scheduler
                 .advance_to(super::observation::monotonic_ns())?;
             let admission = if let Some(store) =
@@ -1933,7 +2017,8 @@ impl<'a> Worker<'a> {
                 &incoming.prompt,
                 initial_prompt_tokens,
                 incoming.prompt.ignore_eos,
-                grammar_constrained,
+                grammar_mask_active,
+                device_grammar_enabled,
             ) {
                 Ok(admission) => admission,
                 Err(error) => {
@@ -2033,6 +2118,7 @@ impl<'a> Worker<'a> {
                 checkpoint_accounting: self.scheduler.request(handle)?.checkpoint_accounting(),
                 held_logprobs: parked.held_logprobs,
                 reasoning: parked.reasoning,
+                pending_grammar_park: None,
             });
             progress = true;
         }
@@ -2220,24 +2306,19 @@ impl<'a> Worker<'a> {
         for token in &generated {
             burst_counts[token.request.slot as usize] += 1;
         }
-        struct GrammarTransition {
-            slot: usize,
-            handle: RequestHandle,
-            exact_len: usize,
-            emitted: u32,
-            remaining: u32,
-            speculative_reasoning: bool,
-            drop_reasoning: bool,
-        }
         let mut stopped = Vec::new();
-        let mut transitions: Vec<GrammarTransition> = Vec::new();
+        let mut transitions: Vec<(usize, RequestHandle, GrammarPark)> = Vec::new();
+        let mut checkpoint_parks: Vec<(usize, RequestHandle, GrammarPark, bool)> = Vec::new();
+        let speculative = !self.config.speculative_widths.is_empty();
+        let can_toggle_in_place = self.can_toggle_grammar_in_place;
         let mut positions = [0usize; crate::execution::REQUEST_LANES];
         for token in generated {
             let slot = token.request.slot as usize;
             let position = positions[slot];
             positions[slot] += 1;
             if stopped.contains(&token.request)
-                || transitions.iter().any(|t| t.handle == token.request)
+                || transitions.iter().any(|(_, h, _)| *h == token.request)
+                || checkpoint_parks.iter().any(|(_, h, _, _)| *h == token.request)
             {
                 continue;
             }
@@ -2245,6 +2326,9 @@ impl<'a> Worker<'a> {
                 .as_mut()
                 .filter(|a| a.request == token.request)
             {
+                if request.pending_grammar_park.is_some() {
+                    continue;
+                }
                 let speculative_grammar = request.incoming.speculative_grammar_reasoning();
                 if speculative_grammar {
                     let allowed = match request
@@ -2293,15 +2377,17 @@ impl<'a> Worker<'a> {
                         let remaining = request.incoming.prompt.max_new_tokens.saturating_sub(emitted);
                         let exact_len = live.prompt_tokens + emitted as usize;
                         if remaining > 0 && exact_len < self.config.limits.max_sequence_tokens {
-                            transitions.push(GrammarTransition {
+                            transitions.push((
                                 slot,
-                                handle: token.request,
-                                exact_len,
-                                emitted,
-                                remaining,
-                                speculative_reasoning: false,
-                                drop_reasoning: false,
-                            });
+                                token.request,
+                                GrammarPark {
+                                    exact_len,
+                                    emitted,
+                                    remaining,
+                                    speculative_reasoning: false,
+                                    drop_reasoning: false,
+                                },
+                            ));
                         } else {
                             request.incoming.fail(Error::execution(
                                 ExecutionError::Completion,
@@ -2433,7 +2519,7 @@ impl<'a> Worker<'a> {
                             .incoming
                             .prompt
                             .reasoning_cut
-                            .take()
+                            .as_ref()
                             .map_or(0, |cut| cut.after);
                         let remaining = request
                             .incoming
@@ -2460,16 +2546,62 @@ impl<'a> Worker<'a> {
                                 stopped.push(token.request);
                                 continue;
                             }
+                            request.incoming.prompt.reasoning_cut = None;
                             let drop_reasoning = !request.incoming.allow_reasoning_reentry();
-                            transitions.push(GrammarTransition {
-                                slot,
-                                handle: token.request,
-                                exact_len,
-                                emitted,
-                                remaining,
-                                speculative_reasoning: false,
-                                drop_reasoning,
-                            });
+                            match decide_grammar_transition(
+                                live,
+                                skipped,
+                                extra,
+                                can_toggle_in_place,
+                            ) {
+                                GrammarTransitionAction::ToggleInPlace => {
+                                    let mask = request
+                                        .incoming
+                                        .prompt
+                                        .grammar
+                                        .as_ref()
+                                        .unwrap()
+                                        .mask()
+                                        .to_vec();
+                                    self.scheduler
+                                        .set_grammar_constrained(token.request, true)?;
+                                    request.incoming.grammar_reasoning_mode = Some(false);
+                                    if drop_reasoning {
+                                        request.reasoning = None;
+                                    }
+                                    self.admissions[slot]
+                                        .as_mut()
+                                        .unwrap()
+                                        .set_grammar(crate::model::AdmissionGrammar::Masked(mask));
+                                }
+                                GrammarTransitionAction::CheckpointPark { pause_for_drain } => {
+                                    checkpoint_parks.push((
+                                        slot,
+                                        token.request,
+                                        GrammarPark {
+                                            exact_len,
+                                            emitted,
+                                            remaining,
+                                            speculative_reasoning: false,
+                                            drop_reasoning,
+                                        },
+                                        pause_for_drain,
+                                    ));
+                                }
+                                GrammarTransitionAction::Rollback => {
+                                    transitions.push((
+                                        slot,
+                                        token.request,
+                                        GrammarPark {
+                                            exact_len,
+                                            emitted,
+                                            remaining,
+                                            speculative_reasoning: false,
+                                            drop_reasoning,
+                                        },
+                                    ));
+                                }
+                            }
                         }
                     }
                 } else if !speculative_grammar
@@ -2493,29 +2625,92 @@ impl<'a> Worker<'a> {
                         && remaining > 1
                         && exact_len + 1 < self.config.limits.max_sequence_tokens
                     {
-                        transitions.push(GrammarTransition {
-                            slot,
-                            handle: token.request,
-                            exact_len,
-                            emitted,
-                            remaining,
-                            speculative_reasoning: true,
-                            drop_reasoning: false,
-                        });
+                        match decide_grammar_transition(live, skipped, 0, can_toggle_in_place) {
+                            GrammarTransitionAction::ToggleInPlace => {
+                                if speculative {
+                                    self.scheduler
+                                        .set_grammar_constrained(token.request, false)?;
+                                    self.admissions[slot].as_mut().unwrap().set_grammar(
+                                        crate::model::AdmissionGrammar::Disabled,
+                                    );
+                                } else {
+                                    self.admissions[slot].as_mut().unwrap().set_grammar(
+                                        crate::model::AdmissionGrammar::UnmaskedEnabled,
+                                    );
+                                }
+                                request.incoming.grammar_reasoning_mode = Some(true);
+                            }
+                            GrammarTransitionAction::CheckpointPark { pause_for_drain } => {
+                                checkpoint_parks.push((
+                                    slot,
+                                    token.request,
+                                    GrammarPark {
+                                        exact_len,
+                                        emitted,
+                                        remaining,
+                                        speculative_reasoning: true,
+                                        drop_reasoning: false,
+                                    },
+                                    pause_for_drain,
+                                ));
+                            }
+                            GrammarTransitionAction::Rollback => {
+                                transitions.push((
+                                    slot,
+                                    token.request,
+                                    GrammarPark {
+                                        exact_len,
+                                        emitted,
+                                        remaining,
+                                        speculative_reasoning: true,
+                                        drop_reasoning: false,
+                                    },
+                                ));
+                            }
+                        }
                     }
                 }
             }
         }
         self.retire(&stopped)?;
-        for transition in transitions {
-            self.park_grammar_transition(
-                transition.slot,
-                transition.exact_len,
-                transition.emitted,
-                transition.remaining,
-                transition.speculative_reasoning,
-                transition.drop_reasoning,
-            )?;
+        for lane in &measured_step.lanes {
+            let slot = lane.request.slot as usize;
+            let Some(active) = self.active[slot].as_ref() else {
+                continue;
+            };
+            if active.request != lane.request || active.pending_grammar_park.is_none() {
+                continue;
+            }
+            let live = self.scheduler.request(lane.request)?;
+            if !live.paused_for_park() || live.pending() != 0 {
+                continue;
+            }
+            let exact_len = active.pending_grammar_park.as_ref().unwrap().exact_len;
+            if live.error_code.is_some() {
+                self.active[slot].as_mut().unwrap().pending_grammar_park = None;
+                self.scheduler.finish_for_park(lane.request)?;
+            } else if live.consumed_tokens <= exact_len as u64 && !live.deferred_prefill() {
+                self.scheduler.finish_for_park(lane.request)?;
+            } else {
+                let park = self.active[slot]
+                    .as_mut()
+                    .unwrap()
+                    .pending_grammar_park
+                    .take()
+                    .unwrap();
+                transitions.push((slot, lane.request, park));
+            }
+        }
+        for (slot, handle, park, pause_for_drain) in checkpoint_parks {
+            if pause_for_drain {
+                self.scheduler.pause_for_park(handle)?;
+            } else {
+                self.scheduler.finish_for_park(handle)?;
+            }
+            self.active[slot].as_mut().unwrap().pending_grammar_park = Some(park);
+        }
+        for (slot, _, park) in transitions {
+            self.park_grammar_transition(slot, &park)?;
         }
         Ok(())
     }
@@ -2537,6 +2732,36 @@ impl<'a> Worker<'a> {
                         .ok_or("conditioned window lacks admission")?
                         .handle = active.request;
                     progress = true;
+                }
+            }
+            if let Some(request) = &mut self.active[slot] {
+                let live = self.scheduler.request(request.request)?;
+                if live.phase == RequestPhase::Finishing
+                    && live.last_use() <= self.scheduler.completed()
+                    && !live.paused_for_park()
+                    && let Some(park) = request.pending_grammar_park.take()
+                {
+                    if let Some(error) = live.error_code {
+                        let handle = request.request;
+                        request
+                            .incoming
+                            .fail(ExecutionError::Device { code: error }.into());
+                        self.scheduler.finish(handle)?;
+                        self.clear_active_slot(slot);
+                    } else {
+                        let tokens = live.tokens()[..park.exact_len].to_vec();
+                        self.park_with_tokens(
+                            slot,
+                            tokens,
+                            park.emitted,
+                            park.remaining,
+                            true,
+                            Some(park.speculative_reasoning),
+                            park.drop_reasoning,
+                        )?;
+                    }
+                    progress = true;
+                    continue;
                 }
             }
             if self.park_if_preempted(slot)? {
@@ -2740,9 +2965,13 @@ impl<'a> Worker<'a> {
     /// becomes the prompt, its output limit drops by what it generated, and its output
     /// state and counters carry over to the next admission.
     fn park_if_preempted(&mut self, slot: usize) -> Result<bool> {
-        let Some(handle) = self.active[slot].as_ref().map(|active| active.request) else {
+        let Some(active) = self.active[slot].as_ref() else {
             return Ok(false);
         };
+        if active.pending_grammar_park.is_some() {
+            return Ok(false);
+        }
+        let handle = active.request;
         let live = self.scheduler.request(handle)?;
         if !live.preempted()
             || live.phase != RequestPhase::Finishing
@@ -2774,26 +3003,18 @@ impl<'a> Worker<'a> {
         self.park_with_tokens(slot, tokens, generated, remaining, true, None, false)
     }
 
-    fn park_grammar_transition(
-        &mut self,
-        slot: usize,
-        exact_len: usize,
-        emitted: u32,
-        remaining: u32,
-        speculative_reasoning: bool,
-        drop_reasoning: bool,
-    ) -> Result<()> {
+    fn park_grammar_transition(&mut self, slot: usize, park: &GrammarPark) -> Result<()> {
         let handle = self.active[slot].as_ref().unwrap().request;
         let live = self.scheduler.request(handle)?;
-        let tokens = live.tokens()[..exact_len].to_vec();
+        let tokens = live.tokens()[..park.exact_len].to_vec();
         self.park_with_tokens(
             slot,
             tokens,
-            emitted,
-            remaining,
+            park.emitted,
+            park.remaining,
             false,
-            Some(speculative_reasoning),
-            drop_reasoning,
+            Some(park.speculative_reasoning),
+            park.drop_reasoning,
         )
     }
 
@@ -3491,7 +3712,7 @@ fn begin_pool_lookup(
         }
     } else {
         let Ok(plan) = scheduler.plan_admission_with_core_parameters(
-            &incoming.spec(),
+            &incoming.spec(false),
             &incoming.prompt.core_parameters,
         ) else {
             return false;
@@ -3865,7 +4086,7 @@ mod tests {
                     vision_token_indices: vec![-1],
                     ..Default::default()
                 },
-                grammar_mask: None,
+                grammar: crate::model::AdmissionGrammar::Disabled,
                 ignore_eos: false,
                 prompt_logprobs: false,
             })
@@ -4426,6 +4647,7 @@ mod tests {
             carried: Carried::default(),
             checkpoint_accounting: Default::default(),
             reasoning: None,
+            pending_grammar_park: None,
         };
         let mut active: [Option<Active<'_>>; 4] = std::array::from_fn(|_| None);
         active[failed.slot as usize] = Some(make_active(failed, incoming));
@@ -4443,7 +4665,7 @@ mod tests {
                     vision_token_indices: vec![-1],
                     ..Default::default()
                 },
-                grammar_mask: None,
+                grammar: crate::model::AdmissionGrammar::Disabled,
                 ignore_eos: false,
                 prompt_logprobs: false,
             });
@@ -4621,6 +4843,7 @@ mod tests {
             carried: Carried::default(),
             checkpoint_accounting: Default::default(),
             reasoning: None,
+            pending_grammar_park: None,
         };
         request.incoming.observe_token(0, 0);
         assert!(!request.emit_output(0, &[248046], None).unwrap());

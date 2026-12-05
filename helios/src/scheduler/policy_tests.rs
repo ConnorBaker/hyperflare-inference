@@ -9522,6 +9522,116 @@ fn deferred_terminal_prefill_at_checkpoint_cut_credits_reconciled_segment_wait()
 }
 
 #[test]
+fn mixed_candidates_price_fill_and_kv_context_per_prompt_and_decode_only() {
+    let mut s = mixed_engine(4, false, &[(4, 1, 2048, 2 * MS)]);
+    throughput_only(&mut s);
+
+    // Train Mixed(4, 1, 2048) with distinct decode-only (1 ms), full shallow (2 ms),
+    // and deep-context full (6 ms at 32k) observations so Mixed beats separate graphs.
+    let observe_mixed = |s: &mut RequestScheduler, prompt: Option<(usize, u64)>, ns: u64| {
+        let step = ScheduledStep {
+            draft_tokens: 0,
+            kind: GraphKind::Mixed,
+            batch_capacity: 4,
+            token_capacity: 1,
+            packed_token_capacity: 0,
+            mixed: Some(MixedStep {
+                prefill_capacity: 2048,
+                prefill_row: prompt.map(|_| 0),
+                speculative: false,
+            }),
+            lanes: match prompt {
+                Some((tokens, start_position)) => vec![
+                    ScheduledLane {
+                        request: RequestHandle { slot: 0, generation: 1 },
+                        start_position,
+                        tokens,
+                    },
+                    ScheduledLane {
+                        request: RequestHandle { slot: 1, generation: 1 },
+                        start_position: 128,
+                        tokens: 1,
+                    },
+                ],
+                None => vec![ScheduledLane {
+                    request: RequestHandle { slot: 1, generation: 1 },
+                    start_position: 128,
+                    tokens: 1,
+                }],
+            },
+            requires_feedback: true,
+        };
+        s.costs.observe(&step, gpu_time(ns));
+    };
+    s.advance_to(s.now_ns + s.policy.estimate_ttl_ns + 1).unwrap();
+    observe_mixed(&mut s, None, MS);
+    observe_mixed(&mut s, Some((2048, 0)), 2 * MS);
+    observe_mixed(&mut s, Some((2048, 32_768)), 6 * MS);
+
+    // Two prefillers with identical 2048-token chunk work: `deep` is at 32k KV context (6 ms)
+    // while `shallow` is at 0 KV context (2 ms), paired with an active decoder.
+    let d = add(&mut s, 1, 64, 1024);
+    ready(&mut s, &[d]);
+    let deep = add(&mut s, 2, 40_000, 128);
+    let shallow = add(&mut s, 3, 4096, 128);
+    initialize(&mut s, deep);
+    initialize(&mut s, shallow);
+    s.request_mut(deep).unwrap().consumed_tokens = 32_768;
+    s.request_mut(deep).unwrap().scheduled_consumed = 32_768;
+
+    let plan = s.plan().unwrap();
+    assert_eq!(plan.kind, GraphKind::Mixed);
+    let prefill_row = plan.mixed.as_ref().unwrap().prefill_row.unwrap();
+    // Shallow prompt (2 ms) yields strictly higher value-rate than deep prompt (6 ms).
+    assert_eq!(plan.lanes[prefill_row].request, shallow);
+    let est = plan.estimated_duration_ns();
+    assert!((est as i64 - (2 * MS) as i64).abs() < 100_000, "est={est}");
+    assert_eq!(s.estimated_duration_ns(&plan), Some(est));
+}
+
+#[test]
+fn zero_fill_only_mixed_model_does_not_inflate_prefill_service_rates() {
+    let mut s = mixed_engine(4, false, &[(4, 1, 2048, 700 * MS)]);
+    throughput_only(&mut s);
+
+    // Expire startup seed and record only a fast zero-fill (decode-only) Mixed observation (1 ms),
+    // which would otherwise report 2048 tok/ms (~33x above mixed_engine's ~62 tok/ms prefill rate).
+    let prompt = add(&mut s, 1, 4096, 128);
+    initialize(&mut s, prompt);
+    let baseline_rate = s.service_rates(s.request(prompt).unwrap()).0.unwrap();
+    assert!(baseline_rate < 100.0, "baseline_rate={baseline_rate}");
+
+    s.advance_to(s.now_ns + s.policy.estimate_ttl_ns + 1).unwrap();
+    let decode_only_step = ScheduledStep {
+        draft_tokens: 0,
+        kind: GraphKind::Mixed,
+        batch_capacity: 4,
+        token_capacity: 1,
+        packed_token_capacity: 0,
+        mixed: Some(MixedStep {
+            prefill_capacity: 2048,
+            prefill_row: None,
+            speculative: false,
+        }),
+        lanes: vec![ScheduledLane {
+            request: RequestHandle { slot: 0, generation: 1 },
+            start_position: 128,
+            tokens: 1,
+        }],
+        requires_feedback: true,
+    };
+    s.costs.observe(&decode_only_step, gpu_time(MS));
+
+    assert_eq!(s.costs.mixed_duration(4, 1, 2048, 0, 0), Some(MS));
+    assert_eq!(s.costs.mixed_duration(4, 1, 2048, 2048, 0), Some(0));
+    let after_rate = s.service_rates(s.request(prompt).unwrap()).0.unwrap();
+    assert!(
+        (after_rate - baseline_rate).abs() < 1e-6,
+        "zero_fill-only Mixed model must not inflate prefill service_rates: before={baseline_rate}, after={after_rate}"
+    );
+}
+
+#[test]
 fn waiting_init_prices_each_decoding_lane_curve_once_per_candidate_pass() {
     let shapes = [
         (2, 3, 128, 2 * MS),

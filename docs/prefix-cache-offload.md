@@ -93,12 +93,19 @@ handshake rejects mismatched rank modes at startup, and multi-host `--rank` +
 `selene-manager` negotiates raw-only and excludes packed records for
 multi-process sessions):
 
-- In `gpu` mode, new captures encode on GPU as `GKV1`, matrix-predictor and
-  large-page (>= 256 KiB) `GKV1` restores decode on GPU (falling back to the
-  bounded CPU pool if a background capture holds the GPU codec), and smaller
-  non-matrix `GKV1` and `ZKV1` restores decode on the bounded CPU worker pool
-  over async HtoD DMA so critical-path restores do not stall behind foreground
-  GPU saturation. All active offload tiers (`memory`, `disk`, `pool`) share one
+- In `gpu` mode, new captures encode on GPU as `GKV1`, acquiring
+  `CopyEngineGate::enter_offload_batch` before locking the per-rank GPU codec
+  mutex so background captures blocked on active peer-copy graphs do not hold
+  the codec mutex. Matrix-predictor and large-page (>= 256 KiB) `GKV1` restores
+  partition windows into maximal GPU-batched, CPU-batched, and singleton runs
+  so leading or interleaved `Literal` and CPU-routed pages do not disable GPU
+  batching for subsequent `GKV1` pages. Foreground GPU restores non-blockingly
+  acquire the codec mutex and `CopyEngineGate::try_enter_offload_batch`,
+  falling back immediately to the bounded CPU pool without blocking or
+  consuming a gate wave token when a background capture holds the GPU codec or
+  a peer-copy graph blocks the gate. Smaller non-matrix `GKV1` and `ZKV1`
+  restores decode on the bounded CPU worker pool over async HtoD DMA so
+  critical-path restores do not stall behind foreground GPU saturation. All active offload tiers (`memory`, `disk`, `pool`) share one
   3-buffer aliased per-rank `GpuRankCodec` workspace (~130 MiB per GPU on
   GLM-5.3-Flash TP4, ~32 MiB per GPU on DeepSeek-V4.1-Flash TP4, ~440 MiB on
   Qwen3.8-Flash-Next TP1) with no secondary CUDA primary context. Because `gpu`
