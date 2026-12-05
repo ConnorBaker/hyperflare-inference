@@ -18,6 +18,71 @@ index 145b475..29c1b89 100644
                         for name in self._sources)):
              raise ValueError(f"{prefix}: missing quantized_layers declaration for non-plain weight storage")
          return str(weight.dtype).removeprefix("torch.")
+diff --git a/hyperflare_recipes/recipes/qwen38/bootstrap.py b/hyperflare_recipes/recipes/qwen38/bootstrap.py
+index aaf912f..eaa2b35 100644
+--- a/hyperflare_recipes/recipes/qwen38/bootstrap.py
++++ b/hyperflare_recipes/recipes/qwen38/bootstrap.py
+@@ -6,7 +6,6 @@
+
+ from __future__ import annotations
+
+-import contextlib
+ import hashlib
+ import json
+ from dataclasses import dataclass, field
+@@ -326,19 +325,8 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage=N
+ def prepare_model(snapshot: Path, config: PreparationConfig | None = None, *, progress=None,
+                   compile_decoder: bool = True, rank: int = 0, group=None, core_storage=None) -> PreparedModel:
+     config = PreparationConfig() if config is None else config
+-    transient = contextlib.ExitStack()
+-    try:
+-        prepared = _prepare_model(snapshot, config, progress=progress, compile_decoder=compile_decoder,
+-            rank=rank, group=group, core_storage=core_storage, transient=transient)
+-    except BaseException as error:
+-        try:
+-            transient.close()
+-        except BaseException as cleanup_error:
+-            error.add_note(f"transient allocation scope cleanup failed: {cleanup_error!r}")
+-        raise
+-    else:
+-        transient.close()
+-        return prepared
++    return _prepare_model(snapshot, config, progress=progress, compile_decoder=compile_decoder,
++                          rank=rank, group=group, core_storage=core_storage)
+
+
+ def _validate_rotary_context(text_config, context: int, device: torch.device,
+@@ -380,7 +368,7 @@ def _qwen4_template_asset(source: bytes) -> dict[str, str]:
+
+
+ @with_autotune_effort
+-def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *, transient,
++def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *,
+                    progress=None, compile_decoder: bool = True, rank: int = 0,
+                    group=None, core_storage=None) -> PreparedModel:
+     from transformers.models.qwen4_exp.modeling_qwen4_exp import Qwen4ExpVisionModel
+@@ -406,10 +394,8 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *, t
+     with phase(progress, "Inspect checkpoint"):
+         manifest = inspect_qwen38_checkpoint(snapshot)
+     g = manifest.geometry
+-    # Loading, construction and tuning free most of what they allocate; a transient core pool returns
+-    # that memory to the device once tuning completes, before compiled forwards are bound.
+-    if core_storage is not None:
+-        transient.enter_context(core_storage.transient())
++    # The enclosing CoreStorage pool owns request buffers and operator state
++    # that survive tuning and are referenced by the exported serving graphs.
+     from hyperflare_recipes.components.tiered_moe_offload import TieredMoeAttachment
+
+     tiered = TieredMoeAttachment.configure(
+@@ -816,7 +802,7 @@ def _prepare_model(snapshot: Path, config: PreparationConfig | None = None, *, t
+         if config.mixed_shapes and speculation is None:
+             mixed_owner.scratch = mixed_owner.sampling_workspace = None
+         session.register_scratch(workspaces)
+-        with phase(progress, "Prepare and tune kernels") as stage, transient:
++        with phase(progress, "Prepare and tune kernels") as stage:
+             tuning = session.tune(show_progress=progress is not None, console=stage.console)
+         workspaces.release_preparation()
+         scratch = s = None
 diff --git a/hyperflare_recipes/recipes/qwen38/checkpoint.py b/hyperflare_recipes/recipes/qwen38/checkpoint.py
 index b21a929..8569630 100644
 --- a/hyperflare_recipes/recipes/qwen38/checkpoint.py
