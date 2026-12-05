@@ -50,7 +50,7 @@ fn ranges(
     if !granularity.is_power_of_two() {
         return Err(invalid("invalid host allocation granularity"));
     }
-    let mut ranges = allocations
+    let ranges = allocations
         .map(|(address, bytes)| {
             let end = address
                 .checked_add(bytes as u64)
@@ -59,15 +59,7 @@ fn ranges(
             Ok((address & !(granularity - 1), end & !(granularity - 1)))
         })
         .collect::<Result<Vec<_>>>()?;
-    ranges.sort_unstable();
-    let mut merged: Vec<(u64, u64)> = Vec::new();
-    for (start, end) in ranges {
-        if let Some(last) = merged.last_mut().filter(|last| start <= last.1) {
-            last.1 = last.1.max(end);
-        } else {
-            merged.push((start, end));
-        }
-    }
+    let merged = super::merge_sorted_intervals(ranges);
     Ok(merged
         .into_iter()
         .map(|(start, end)| (start, (end - start) as usize))

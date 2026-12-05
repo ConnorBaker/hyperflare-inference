@@ -146,6 +146,7 @@ fn scheduler_with_geometry(active: usize, pages: u32, snapshots: u32, page_token
             completion_inputs: vec![],
             speculative_allocations: vec![],
             state_rows_per_request: None,
+            core_parameters: vec![],
         },
     )
     .unwrap();
@@ -606,6 +607,7 @@ fn configured_prefill_chunks_and_tails_preserve_alignment_and_live_page_extents(
                 completion_inputs: vec![],
             speculative_allocations: vec![],
                 state_rows_per_request: None,
+                core_parameters: vec![],
             },
         )
         .unwrap();
@@ -686,6 +688,7 @@ fn invalid_prefill_limits_reject_before_request_resources_are_created() {
                 completion_inputs: vec![],
             speculative_allocations: vec![],
                 state_rows_per_request: None,
+                core_parameters: vec![],
             },
         );
         assert!(matches!(
@@ -2405,6 +2408,7 @@ fn declared_model_capabilities_drive_state_slots_and_vision_buckets() {
         completion_inputs: vec![],
             speculative_allocations: vec![],
         state_rows_per_request: None,
+        core_parameters: vec![],
     };
     let limits = SchedulerLimits {
         request_slots: 1,
@@ -2464,6 +2468,21 @@ fn declared_model_capabilities_drive_state_slots_and_vision_buckets() {
             completion_inputs: vec![],
             speculative_allocations: vec![],
             state_rows_per_request: None,
+            ..capabilities.clone()
+        },
+        SchedulerCapabilities {
+            core_parameters: vec![
+                crate::model::contract::CoreParameter {
+                    name: "gain".into(),
+                    default_value: 0.5,
+                    range: None,
+                },
+                crate::model::contract::CoreParameter {
+                    name: "gain".into(),
+                    default_value: 0.5,
+                    range: None,
+                },
+            ],
             ..capabilities
         },
     ] {
@@ -2694,6 +2713,7 @@ fn inbound_request_waits_unscheduled_then_restores_like_a_gpu_prefix_hit() {
             chain_pages: ticket.pages.clone(),
             tail_pages: 1,
             slot: ticket.slot,
+            prefill_saved_ns: 0,
         }]
     );
     assert!(scheduler.take_publications().is_empty());
@@ -2889,6 +2909,7 @@ fn inbound_restore_above_a_resident_checkpoint_pins_the_ancestor_until_completio
             chain_pages: chain.clone(),
             tail_pages: 1,
             slot: ticket.slot,
+            prefill_saved_ns: 0,
         }]
     );
     init(&mut scheduler, 4);
@@ -3638,6 +3659,7 @@ fn take_publications_reports_boundaries_and_defers_terminals() {
             chain_pages: first_page.clone(),
             tail_pages: 1,
             slot: scheduler.snapshot_slot(scheduler.cache().checkpoint(system).unwrap().snapshot()),
+            prefill_saved_ns: 0,
         }]
     );
     let step = scheduler.plan().unwrap();
@@ -3690,6 +3712,7 @@ fn take_publications_reports_boundaries_and_defers_terminals() {
             chain_pages: pages[..2].to_vec(),
             tail_pages: 1,
             slot: scheduler.snapshot_slot(scheduler.cache().checkpoint(prompt).unwrap().snapshot()),
+            prefill_saved_ns: 0,
         }]
     );
     let terminal = scheduler.cache().checkpoint(terminal).unwrap();

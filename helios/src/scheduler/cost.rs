@@ -124,6 +124,10 @@ impl PrefillPredictor {
         self.constant_nanos
     }
 
+    pub fn has_positive_fill(&self) -> bool {
+        self.pos_u_max > 0.0
+    }
+
     pub fn has_deep_context(&self) -> bool {
         self.has_deep_context
     }
@@ -134,7 +138,7 @@ impl PrefillPredictor {
     }
 
     pub fn with_borrowed_context_slope(mut self, theta2: f64) -> Self {
-        if !self.has_deep_context && theta2 > 0.0 && theta2.is_finite() {
+        if !self.has_deep_context && self.pos_u_max > 0.0 && theta2 > 0.0 && theta2.is_finite() {
             self.theta[2] = theta2;
             self.constant_nanos = None;
         }
@@ -159,6 +163,13 @@ impl PrefillPredictor {
             return FullChunkAffine {
                 exact_constant_ns: Some(nanos),
                 intercept_ns: nanos as f64,
+                slope_per_pos_ns: 0.0,
+            };
+        }
+        if self.pos_u_max <= 0.0 {
+            return FullChunkAffine {
+                exact_constant_ns: Some(0),
+                intercept_ns: 0.0,
                 slope_per_pos_ns: 0.0,
             };
         }
@@ -194,6 +205,11 @@ impl PrefillPredictor {
                 self.t_at_umin
             };
             return clamp_nanos(base);
+        }
+        if self.pos_u_max <= 0.0 {
+            // Only zero-fill (decode-only) samples have been observed; positive-fill duration
+            // remains unmeasured (0 ns) until a positive-fill step executes.
+            return 0;
         }
         let cap = self.capacity.max(1);
         let u = work.clamp(1, cap) as f64 / cap as f64;
@@ -339,7 +355,11 @@ impl PrefillCostModel {
         }
         let predictor = self.fit();
         self.predictor = Some(predictor);
-        predictor.predict(self.capacity, 0)
+        if predictor.has_positive_fill() {
+            predictor.predict(self.capacity, 0)
+        } else {
+            predictor.predict(0, 0)
+        }
     }
 
     fn fit(&self) -> PrefillPredictor {
@@ -449,7 +469,7 @@ impl PrefillCostModel {
             }
         }
         let wide_or_full_positive =
-            pos_u_max == 0.0 || pos_u_max >= 1.0 - 1e-9 || (pos_u_max - pos_u_min) >= 0.15;
+            pos_u_max > 0.0 && (pos_u_max >= 1.0 - 1e-9 || (pos_u_max - pos_u_min) >= 0.15);
         let constant_nanos = (best_theta[1] == 0.0
             && best_theta[2] == 0.0
             && wide_or_full_positive)
@@ -1884,10 +1904,20 @@ mod tests {
             "barely sub-linear positive-fill points without zero_fill must not collapse work==0"
         );
 
-        // Post-TTL zero_fill plus a single narrow positive tail (u=0.0625) must still apply
-        // the bounded 4x upward floor over positive-fill strata (64 ms vs 31 ms raw NNLS).
+        // Post-TTL zero_fill-only observations must price decode-only (work==0) accurately while
+        // leaving positive-fill queries unmeasured (0 ns, non-constant) until a positive-fill step
+        // executes, so full-chunk prefills are never under-priced at decode_ns.
         costs.advance_to(1_000_000_000 + 3 * ttl + 3, ttl);
         costs.observe(&mixed_step(4, 1, 2048, None), make_test_timing(15_000_000));
+        let zero_only_pred = costs.mixed_entry(4, 1, 2048).flatten().unwrap();
+        assert_eq!(zero_only_pred.constant_ns(), None);
+        assert!(!zero_only_pred.has_positive_fill());
+        assert_eq!(costs.mixed_duration(4, 1, 2048, 0, 0), Some(15_000_000));
+        assert_eq!(costs.mixed_duration(4, 1, 2048, 2048, 0), Some(0));
+        assert_eq!(costs.mixed_duration(4, 1, 2048, 2048, 32_768), Some(0));
+
+        // Adding a single narrow positive tail (u=0.0625) on top of zero_fill must still apply
+        // the bounded 4x upward floor over positive-fill strata (64 ms vs 31 ms raw NNLS).
         costs.observe(&mixed_step(4, 1, 2048, Some((128, 0))), make_test_timing(16_000_000));
         let guarded_with_zero = costs.mixed_duration(4, 1, 2048, 2048, 0).unwrap();
         assert_eq!(guarded_with_zero, 64_000_000);

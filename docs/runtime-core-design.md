@@ -163,7 +163,11 @@ conversions, inline assembly, or opaque calls retain conservative argument
 scanning. Untyped structs, tensor maps, globals, and integer/byte storage without
 a numeric role are scanned for address candidates. This can retain false
 positives and retains complete backing segments, including unused bytes within
-a reachable segment. The preparation metadata does not enter the serving index.
+a reachable segment. Argument-relative 8-byte-aligned kernel-argument values
+inside the recorded address envelope that resolve to no active recorded
+allocation (a gap between allocations or an inactive range) are reported on
+stderr per rank as a non-blocking diagnostic without retaining inactive storage.
+The preparation metadata does not enter the serving index.
 Omitted arena allocations keep their virtual ranges reserved and physically unmapped,
 so an unexpected access faults instead of reaching another allocation.
 
@@ -356,7 +360,9 @@ compresses, hashes, and syncs each rank's archive before publication.
 
 Native stderr rows omit the Flare banner. Rank-zero capture reports storage
 clearing, graph inspection and serialization, module/global capture, storage scans,
-weight materialization, and frontend assets. Coordinators report export peer waits,
+weight materialization, and frontend assets. Each rank also writes a bounded
+stderr summary when kernel-argument reachability scanning finds aligned
+unresolved address candidates. Coordinators report export peer waits,
 rank transfers, and preparation-resource release before publication.
 Publication reports payload assembly, validation, frontend verification, each rank's
 executable compression and installation, each rank's data verification and
@@ -687,13 +693,19 @@ serving dashboard without synchronizing GPU streams. Shutdown drains compute and
 copy streams first, writes `1u32` (release) to the mapped-host `stop_flag`
 reference, and polls `cuStreamQuery` on the worker stream against a bounded
 drain timeout with context save/restore (returning `ExecutionError::Drain` and
-retaining GPU resources on timeout). Resource teardown stops any still-running
-worker, synchronizes the primary context, drains active telemetry counter
-readers before unmapping allocations, and only after context synchronization
-succeeds destroys worker and compute streams, executables, modules, mappings,
-all created green contexts (worker, compute, and optional codec, clearing rather
-than restoring the caller's current context if it referred to any destroyed
-green context), virtual-address reservations, and the primary context.
+retaining GPU resources on timeout). Multi-rank model teardown executes a
+three-phase cross-rank barrier: first, every rank stops both persistent workers
+and async-transfer workers without short-circuiting and synchronizes its CUDA
+context before any rank frees shared memory; second, while `Memory::MappedHost`
+mailboxes and CUDA contexts remain live, Engram background workers and prefix
+offload workers join, after which every rank destroys its streams, executables,
+modules, and allocations (draining active telemetry counter readers before
+unmapping); third, every rank destroys all created green contexts (worker,
+compute, and optional codec, clearing rather than restoring the caller's current
+context if it referred to any destroyed green context), virtual-address
+reservations, and primary CUDA contexts in reverse rank order. If any rank fails
+drain, all ranks retain their CUDA and host resources until process
+exit.
 
 Before CUDA initialization or serving worker threads, Flare restricts
 `CUDA_VISIBLE_DEVICES` to `--gpus`, resolving indices within an inherited mask.
@@ -763,9 +775,12 @@ maximum prefill chunk; intermediate prefill capacities are optional.
 tokens per completion. Zero or omission resolves to eight; positive values are
 literal. ABI6 records contain 16 metadata fields followed by that many token
 fields. Logprob storage uses the same token capacity. Optional survival storage
-uses one fewer position. Proposal-confidence buffers may have one through T−1
-positions and must cover every graph’s confidence width, where T is the completion
-token capacity. Capacity one omits these zero-depth outputs. All ranks must agree on the resolved capacity. Graph widths
+uses one fewer position. Proposal-confidence buffers (`proposal_confidence`)
+are contiguous FP32 storage with shape `[2, request_capacity, draft_capacity]`,
+indexed by completion frame, submission row (sized to
+`request_capacity = Execution.max_active.next_power_of_two()`), and draft depth
+`1..=completion_token_capacity - 1`, covering every graph’s confidence width.
+Capacity one omits these zero-depth outputs. All ranks must agree on the resolved capacity. Graph widths
 fit this capacity; continuation-state storage has independently declared geometry.
 
 Execution metadata identifies complete speculative programs by B/D/W/P: request
@@ -781,7 +796,10 @@ reads. Graph names do not select semantics.
 inputs bind immutable ceilings and leave actual lengths to a captured GPU causal
 allocator. Fixed prefix selection supports host-allocated ragged programs; GPU
 allocation requires adaptive selection. A confidence output declares
-`confidence_width` and uses FP32 `[2, request_slots, draft_capacity]` frames.
+`confidence_width` and uses FP32 `[2, request_capacity, draft_capacity]`
+submission-row frames (where
+`request_capacity = Execution.max_active.next_power_of_two()` and
+`draft_capacity` is in `1..=completion_token_capacity - 1`).
 
 `flare run` accepts `--max-concurrency`, `--mtp-draft-tokens`, and adaptive/fixed
 selection flags. Unspecified values retain core defaults. A concurrency limit
