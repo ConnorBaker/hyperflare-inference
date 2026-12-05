@@ -569,6 +569,8 @@ mod tests {
                 node_count: 1,
                 edge_count: 0,
                 functions: vec![function],
+                min_compute_sms: 0,
+                max_cluster_size: 0,
             })
             .collect();
         let functions = execution
@@ -626,7 +628,7 @@ mod tests {
         for name in ["tune", "unused_tune"] {
             core.graphs.push(Graph {
                 name: name.into(), flags: 0, resource: name.into(), node_count: 1, edge_count: 0,
-                functions: vec![function],
+                functions: vec![function], min_compute_sms: 0, max_cluster_size: 0,
             });
         }
         let execution = core.execution.as_mut().unwrap();
@@ -690,6 +692,8 @@ mod tests {
                 node_count: 1,
                 edge_count: 0,
                 functions: vec![function],
+                min_compute_sms: 0,
+                max_cluster_size: 0,
             });
             core.execution.as_mut().unwrap().persistent_workers = vec![wire::PersistentWorker {
                 worker_sm_count: 8,
@@ -748,6 +752,8 @@ mod tests {
             node_count: 1,
             edge_count: 0,
             functions: vec![function],
+            min_compute_sms: 0,
+            max_cluster_size: 0,
         });
         two_workers[0]
             .execution
@@ -1226,6 +1232,8 @@ mod tests {
                     edge_count: 0,
                     flags: 0,
                     functions: vec![0],
+                    min_compute_sms: 0,
+                    max_cluster_size: 0,
                 });
             }
             LoadOptions {
@@ -1551,6 +1559,8 @@ mod tests {
                     edge_count: 0,
                     flags: 0,
                     functions: vec![0],
+                    min_compute_sms: 0,
+                    max_cluster_size: 0,
                 });
             }
             LoadOptions {
@@ -1601,6 +1611,8 @@ mod tests {
                         edge_count: 0,
                         flags: 0,
                         functions: vec![0],
+                        min_compute_sms: 0,
+                        max_cluster_size: 0,
                     });
                 }
             }
@@ -1694,6 +1706,7 @@ mod tests {
         core.graphs = core.execution.as_ref().unwrap().graphs.iter().map(|graph| Graph {
             name: graph.name.clone(), flags: 0, resource: graph.name.clone(),
             node_count: 1, edge_count: 0, functions: vec![0],
+            min_compute_sms: 0, max_cluster_size: 0,
         }).collect();
     }
 
