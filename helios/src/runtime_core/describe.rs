@@ -213,6 +213,146 @@ fn accumulate_sizing(
     Ok(())
 }
 
+fn async_transfers_json(execution: Option<&wire::Execution>) -> Vec<Value> {
+    execution
+        .map(|e| {
+            e.async_transfers
+                .iter()
+                .map(|c| {
+                    json!({
+                        "name": c.name,
+                        "device_pool": c.device_pool,
+                        "control": c.control.as_ref().map(|r| json!({
+                            "allocation": r.allocation,
+                            "offset": r.offset,
+                        })),
+                        "control_bytes": c.control_bytes,
+                        "device_completions": c.device_completions.as_ref().map(|r| json!({
+                            "allocation": r.allocation,
+                            "offset": r.offset,
+                        })),
+                        "completion_slots": c.completion_slots,
+                        "ring_capacity": c.ring_capacity,
+                        "max_host_pool_bytes": c.max_host_pool_bytes,
+                        "alignment": c.alignment,
+                        "extent_count": c.extents.len(),
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn tuning_graphs_json(execution: Option<&wire::Execution>) -> Vec<Value> {
+    execution
+        .map(|e| {
+            e.tuning_graphs
+                .iter()
+                .map(|g| {
+                    json!({
+                        "name": g.name,
+                        "outputs": g.outputs,
+                        "status_buffer": g.status_buffer,
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn persistent_workers_json(execution: Option<&wire::Execution>) -> Vec<Value> {
+    execution
+        .map(|e| {
+            e.persistent_workers
+                .iter()
+                .map(|w| {
+                    json!({
+                        "graph": w.graph,
+                        "worker_sm_count": w.worker_sm_count,
+                        "metrics_count": w.metrics_count,
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn external_extents_json(extents: &[pwire::ExternalExtentTable]) -> Vec<Value> {
+    extents
+        .iter()
+        .map(|table| {
+            let segment_bytes: u64 = table
+                .segments
+                .iter()
+                .filter_map(|use_| use_.slice.as_ref())
+                .map(|slice| slice.nbytes)
+                .sum();
+            let directory_bytes: u64 = table
+                .directory
+                .as_ref()
+                .and_then(|use_| use_.slice.as_ref())
+                .map_or(0, |slice| slice.nbytes);
+            json!({
+                "channel": table.channel,
+                "segments": table.segments.len(),
+                "segment_bytes": segment_bytes,
+                "directory_bytes": directory_bytes,
+            })
+        })
+        .collect()
+}
+
+fn device_pools_from_sizing<'a>(
+    items: impl Iterator<Item = (&'a str, Option<&'a wire::Sizing>, Option<Memory>)>,
+) -> Vec<Value> {
+    items
+        .filter_map(|(name, sizing, memory)| {
+            let sizing = sizing?;
+            if wire::Capacity::try_from(sizing.capacity) != Ok(wire::Capacity::DevicePool) {
+                return None;
+            }
+            Some(json!({
+                "name": name,
+                "unit_bytes": sizing.unit_bytes,
+                "maximum": sizing.maximum,
+                "max_bytes": sizing.unit_bytes.saturating_mul(sizing.maximum),
+                "memory": memory.map_or("UNKNOWN", |m| m.as_str_name()),
+            }))
+        })
+        .collect()
+}
+
+pub(super) fn insert_rank_dynamic_metadata<'a>(
+    target: &mut Value,
+    allocations: impl Iterator<Item = (&'a str, Option<&'a wire::Sizing>, Option<Memory>)>,
+    execution: Option<&wire::Execution>,
+    external_extents: Option<&[pwire::ExternalExtentTable]>,
+) {
+    let map = target.as_object_mut().expect("rank JSON must be an object");
+    map.insert(
+        "device_pools".into(),
+        Value::Array(device_pools_from_sizing(allocations)),
+    );
+    map.insert(
+        "async_transfers".into(),
+        Value::Array(async_transfers_json(execution)),
+    );
+    map.insert(
+        "tuning_graphs".into(),
+        Value::Array(tuning_graphs_json(execution)),
+    );
+    map.insert(
+        "persistent_workers".into(),
+        Value::Array(persistent_workers_json(execution)),
+    );
+    if let Some(extents) = external_extents {
+        map.insert(
+            "external_extents".into(),
+            Value::Array(external_extents_json(extents)),
+        );
+    }
+}
+
 pub(super) fn describe_index(
     index: &wire::ModelIndex,
     options: InspectionOptions,
@@ -548,6 +688,18 @@ fn rank_json(rank: usize, bundle: &wire::BundleIndex, options: InspectionOptions
             "region_bytes": r.region_bytes, "varlen_bytes": r.varlen_bytes,
         })),
     });
+    insert_rank_dynamic_metadata(
+        &mut value,
+        bundle.allocations.iter().map(|a| {
+            (
+                a.name.as_str(),
+                a.sizing.as_ref(),
+                Memory::try_from(a.memory).ok(),
+            )
+        }),
+        execution,
+        None,
+    );
     if !options.graphs && !options.all {
         value.as_object_mut().unwrap().remove("execution_graphs");
     }
@@ -795,6 +947,18 @@ fn payload_rank_json(
         })),
         "rebuild_weights": Value::Null,
     });
+    insert_rank_dynamic_metadata(
+        &mut value,
+        core.allocations.iter().map(|a| {
+            (
+                a.name.as_str(),
+                a.sizing.as_ref(),
+                Some(core_memory_wire(a.memory)),
+            )
+        }),
+        execution,
+        Some(&body.external_extents),
+    );
     if !options.graphs && !options.all {
         value.as_object_mut().unwrap().remove("execution_graphs");
     }
@@ -1209,5 +1373,153 @@ mod tests {
         assert_eq!(frontend["prompt_encoder"], "DEEPSEEK_V41");
         assert_eq!(frontend["image_placeholder_token_id"], 7);
         assert!(frontend["tools"].is_null());
+    }
+
+    #[test]
+    fn describe_exposes_device_pool_async_transfers_tuning_graphs_and_external_extents() {
+        let index = wire::ModelIndex {
+            contract: Some(wire::ServingContract {
+                model_contract: Some(wire::ModelContract::default()),
+                ..Default::default()
+            }),
+            frontend: Some(wire::FrontendSettings::default()),
+            sampling_defaults: Some(wire::DefaultSamplingParameters::default()),
+            ranks: vec![wire::BundleIndex {
+                allocations: vec![
+                    wire::Allocation {
+                        name: "tiered_moe_device_pool".into(),
+                        nbytes: 128 * 4096,
+                        alignment: 4096,
+                        file: None,
+                        data_spans: vec![],
+                        relocations: vec![],
+                        address: Some(0x8000_0000_0000),
+                        memory: Memory::Device as i32,
+                        sizing: Some(wire::Sizing {
+                            capacity: wire::Capacity::DevicePool as i32,
+                            unit_bytes: 2_752_512,
+                            maximum: 24_576,
+                        }),
+                    },
+                    wire::Allocation {
+                        name: "aux_device_pool".into(),
+                        nbytes: 4096,
+                        alignment: 4096,
+                        file: None,
+                        data_spans: vec![],
+                        relocations: vec![],
+                        address: Some(0x9000_0000_0000),
+                        memory: Memory::Device as i32,
+                        sizing: Some(wire::Sizing {
+                            capacity: wire::Capacity::DevicePool as i32,
+                            unit_bytes: 1_048_576,
+                            maximum: 1_024,
+                        }),
+                    },
+                ],
+                execution: Some(wire::Execution {
+                    abi_version: 9,
+                    max_active: 4,
+                    tuning_graphs: vec![wire::TuningGraph {
+                        name: "tiered_moe_init".into(),
+                        outputs: vec!["tiered_moe_dir_meta".into()],
+                        status_buffer: "tiered_moe_init_status".into(),
+                    }],
+                    persistent_workers: vec![wire::PersistentWorker {
+                        worker_sm_count: 2,
+                        graph: "worker_graph".into(),
+                        stop_flag: None,
+                        metrics: None,
+                        metrics_count: 8,
+                    }],
+                    async_transfers: vec![wire::AsyncTransfer {
+                        name: "tiered_moe".into(),
+                        device_pool: "tiered_moe_device_pool".into(),
+                        control: Some(wire::Reference {
+                            allocation: "tiered_moe_control".into(),
+                            offset: 0,
+                        }),
+                        control_bytes: 131_328,
+                        device_completions: Some(wire::Reference {
+                            allocation: "tiered_moe_device_completions".into(),
+                            offset: 0,
+                        }),
+                        completion_slots: 8192,
+                        ring_capacity: 1024,
+                        max_host_pool_bytes: 67_645_734_912,
+                        alignment: 4096,
+                        extents: vec![],
+                    }],
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+
+        let summary = describe_index(&index, InspectionOptions::default(), None).unwrap();
+        for key in [
+            "device_pool_unit_bytes",
+            "device_pool_max_units",
+            "device_pool_max_bytes",
+        ] {
+            assert!(summary["cache"].get(key).is_none(), "{key}");
+        }
+        let rank0 = &summary["ranks"][0];
+        assert_eq!(rank0["device_pools"].as_array().unwrap().len(), 2);
+        assert_eq!(rank0["device_pools"][0]["name"], "tiered_moe_device_pool");
+        assert_eq!(rank0["device_pools"][0]["unit_bytes"], 2_752_512);
+        assert_eq!(rank0["device_pools"][0]["maximum"], 24_576);
+        assert_eq!(
+            rank0["device_pools"][0]["max_bytes"],
+            2_752_512u64 * 24_576
+        );
+        assert_eq!(rank0["device_pools"][0]["memory"], "DEVICE");
+        assert_eq!(rank0["device_pools"][1]["name"], "aux_device_pool");
+        assert_eq!(rank0["device_pools"][1]["unit_bytes"], 1_048_576);
+        assert_eq!(rank0["device_pools"][1]["maximum"], 1_024);
+        assert_eq!(rank0["device_pools"][1]["max_bytes"], 1_048_576u64 * 1_024);
+        assert_eq!(rank0["async_transfers"][0]["name"], "tiered_moe");
+        assert_eq!(rank0["async_transfers"][0]["ring_capacity"], 1024);
+        assert_eq!(rank0["async_transfers"][0]["completion_slots"], 8192);
+        assert_eq!(rank0["tuning_graphs"][0]["name"], "tiered_moe_init");
+        assert_eq!(rank0["persistent_workers"][0]["graph"], "worker_graph");
+        assert_eq!(rank0["persistent_workers"][0]["worker_sm_count"], 2);
+        assert!(rank0.get("external_extents").is_none());
+
+        let extents = vec![pwire::ExternalExtentTable {
+            channel: "tiered_moe".into(),
+            directory: Some(pwire::PayloadUse {
+                slice: Some(pwire::PayloadSlice {
+                    payload_id: vec![1; 32],
+                    offset: 0,
+                    nbytes: 589_824,
+                }),
+                ..Default::default()
+            }),
+            segments: vec![
+                pwire::PayloadUse {
+                    slice: Some(pwire::PayloadSlice {
+                        payload_id: vec![2; 32],
+                        offset: 0,
+                        nbytes: 4_294_967_296,
+                    }),
+                    ..Default::default()
+                },
+                pwire::PayloadUse {
+                    slice: Some(pwire::PayloadSlice {
+                        payload_id: vec![3; 32],
+                        offset: 0,
+                        nbytes: 1_073_741_824,
+                    }),
+                    ..Default::default()
+                },
+            ],
+        }];
+        let ext_json = external_extents_json(&extents);
+        assert_eq!(ext_json[0]["channel"], "tiered_moe");
+        assert_eq!(ext_json[0]["segments"], 2);
+        assert_eq!(ext_json[0]["segment_bytes"], 5_368_709_120u64);
+        assert_eq!(ext_json[0]["directory_bytes"], 589_824u64);
     }
 }
