@@ -61,6 +61,7 @@ fn windows_rejects_multi_host_options_before_loading() {
         vec!["--rank", "1"],
         vec!["--rendezvous", "127.0.0.1:29630"],
         vec!["--rank", "0", "--rendezvous", "127.0.0.1:29630"],
+        vec!["--rank", "0", "--rendezvous", "127.0.0.1:29630", "--prestaged"],
     ] {
         let mut arguments = vec!["run", "/nonexistent/model.safetensors"];
         arguments.extend(options);

@@ -190,9 +190,11 @@ fn run() -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
         || !args.hosts.is_empty()
         || args.roce_ring
         || args.roce_chain
+        || args.prestaged
     {
         return Err("multi-host serving is not supported on Windows".into());
     }
+    #[cfg(unix)]
     if let (true, Some(path)) = (args.prestaged, args.core.as_ref()) {
         let primary = launch::primary_path(path);
         if !primary.is_file() {
