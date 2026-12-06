@@ -88,9 +88,10 @@ class RecordedPreparationSession(PreparationSession):
     """
 
     def __init__(self, *, device, checkpoint: str, workload_schema: str,
-                 numerical_policy: str, search_limits=None, namespace=None, race_budget=None,
-                 coordinator=None, headroom_bytes=0, benchmark_storage=None, compile_workers=None,
-                 tuning_replica=None, autotune_effort="default", native_dense_activations=False, lock_gpu_clocks=False):
+                 numerical_policy: str, search_limits=None, namespace=None, forward_namespace=None,
+                 race_budget=None, coordinator=None, headroom_bytes=0, benchmark_storage=None,
+                 compile_workers=None, tuning_replica=None, autotune_effort="default",
+                 native_dense_activations=False, lock_gpu_clocks=False):
         if not isinstance(checkpoint, str) or not checkpoint:
             raise ValueError("tuning requires an exact checkpoint revision")
         if any(not isinstance(value, str) or not value for value in (workload_schema, numerical_policy)):
@@ -101,6 +102,10 @@ class RecordedPreparationSession(PreparationSession):
             raise ValueError("tuning namespace cannot override its workload identity")
         identity.update(checkpoint=checkpoint, workload_schema=workload_schema,
                         numerical_policy=numerical_policy)
+        forward_extra = dict(forward_namespace or {})
+        if reserved.intersection(forward_extra):
+            raise ValueError("forward namespace cannot override its workload identity")
+        self.forward_namespace = FrozenMapping({**identity, **forward_extra})
         self.autotune_effort = AutotuneEffort(autotune_effort).value
         self.native_dense_activations = native_dense_activations
         self.lock_gpu_clocks = lock_gpu_clocks
