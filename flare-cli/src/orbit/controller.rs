@@ -1159,7 +1159,18 @@ impl Controller {
         };
         let path = reply["path"]
             .as_str()
-            .ok_or("DOWNLOAD reply lacks a path")?;
+            .ok_or_else(|| at(&node.name, "DOWNLOAD reply lacks a path".into()))?;
+        let candidate = Path::new(path);
+        if !candidate.is_absolute()
+            || candidate
+                .components()
+                .any(|component| matches!(component, std::path::Component::ParentDir))
+        {
+            return Err(at(
+                &node.name,
+                format!("DOWNLOAD reply path must be a clean absolute path: {path}").into(),
+            ));
+        }
         let reference = format!("{}:{path}", node.name);
         let (id, _) = crate::hub::repository(source).map_err(|e| e.to_string())?;
         let pool_ctx = PoolPlacementContext {
