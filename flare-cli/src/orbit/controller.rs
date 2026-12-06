@@ -261,6 +261,8 @@ pub struct ResolvedCore {
     pub envelope_digest: [u8; 32],
     /// Selected tensor-parallel deployment size, when known.
     pub tensor_parallel: Option<u32>,
+    /// Selected authenticated deployment ID, when known.
+    pub deployment_id: Option<String>,
     /// The primary file, then its companions.
     pub files: Vec<CoreEntry>,
     /// Each member's files and ranges, indexed by rank.
@@ -755,11 +757,6 @@ impl Controller {
         }
         let executable = read_executable(options.executable.as_deref())?;
         let repository = crate::hub::is_repository(Path::new(&core));
-        let resolved = if repository {
-            None
-        } else {
-            Some(self.resolve_core(&core, &mut options.run_args, verify_weights)?)
-        };
 
         // The banner circles while the nodes are read and the group placed; nothing else is
         // printed until it has completed a revolution.
@@ -811,16 +808,30 @@ impl Controller {
         if let Some(banner) = banner {
             banner.finish();
         }
-        let resolved = match resolved {
-            Some(resolved) => resolved,
-            None => self.resolve_repository(
+        let pool_ctx = PoolPlacementContext {
+            nodes: &nodes,
+            statuses: &statuses,
+            candidates: &candidates,
+            gpus: &gpus,
+        };
+        let resolved = if repository {
+            self.resolve_repository(
                 &core,
                 &nodes,
                 &statuses,
                 &gpus,
+                &candidates,
                 &mut options.run_args,
                 verify_weights,
-            )?,
+            )?
+        } else {
+            self.resolve_core_with_pool(
+                &core,
+                &mut options.run_args,
+                verify_weights,
+                None,
+                Some(&pool_ctx),
+            )?
         };
         if repository {
             statuses = all(parallel(&nodes, |_, node| self.query_status(node, None)))?;
@@ -1081,7 +1092,7 @@ impl Controller {
         run_args: &mut crate::cli::Run,
         verify_weights: bool,
     ) -> Result<ResolvedCore, Failure> {
-        self.resolve_core_from(reference, run_args, verify_weights, None)
+        self.resolve_core_with_pool(reference, run_args, verify_weights, None, None)
     }
 
     fn resolve_repository(
@@ -1090,6 +1101,7 @@ impl Controller {
         nodes: &[Node],
         statuses: &[NodeStatus],
         gpus: &[u32],
+        candidates: &[String],
         run_args: &mut crate::cli::Run,
         verify_weights: bool,
     ) -> Result<ResolvedCore, Failure> {
@@ -1150,15 +1162,22 @@ impl Controller {
             .ok_or("DOWNLOAD reply lacks a path")?;
         let reference = format!("{}:{path}", node.name);
         let (id, _) = crate::hub::repository(source).map_err(|e| e.to_string())?;
-        self.resolve_core_from(&reference, run_args, verify_weights, Some(id))
+        let pool_ctx = PoolPlacementContext {
+            nodes,
+            statuses,
+            candidates,
+            gpus,
+        };
+        self.resolve_core_with_pool(&reference, run_args, verify_weights, Some(id), Some(&pool_ctx))
     }
 
-    fn resolve_core_from(
+    fn resolve_core_with_pool(
         &self,
         reference: &str,
         run_args: &mut crate::cli::Run,
         verify_weights: bool,
         origin: Option<&str>,
+        pool: Option<&PoolPlacementContext<'_>>,
     ) -> Result<ResolvedCore, Failure> {
         // The controller computes every rank's ranges, so it verifies every rank's index.
         run_args.rank = None;
@@ -1168,7 +1187,9 @@ impl Controller {
                     format!("cannot access core {reference}: {e}; a node-held core is NODE:/ABSOLUTE/PATH with NODE an orbit node")
                 })?;
                 run_args.serving.verify_weights = verify_weights;
-                let (authorized, publisher) = verify(&primary, run_args, origin, false)?;
+                let dep_id = select_pool_deployment(&primary, run_args, pool)?;
+                let (authorized, publisher) =
+                    verify(&primary, run_args, origin, false, dep_id.as_deref())?;
                 describe(
                     &authorized,
                     &primary,
@@ -1189,7 +1210,9 @@ impl Controller {
                     .mirror_core(&node, &path, &mirror.0)
                     .map_err(|e| at(&node.name, e))?;
                 run_args.serving.verify_weights = false;
-                let (authorized, publisher) = verify(&primary, run_args, origin, true)?;
+                let dep_id = select_pool_deployment(&primary, run_args, pool)?;
+                let (authorized, publisher) =
+                    verify(&primary, run_args, origin, true, dep_id.as_deref())?;
                 describe(
                     &authorized,
                     &primary,
@@ -1396,6 +1419,7 @@ impl Controller {
                 },
                 envelope_digest: core.envelope_digest,
                 tensor_parallel: core.tensor_parallel,
+                deployment_id: core.deployment_id.clone(),
             },
             members: nodes
                 .iter()
@@ -2530,18 +2554,216 @@ pub fn parse_core_reference(text: &str, is_node: impl Fn(&str) -> bool) -> CoreR
     }
 }
 
+struct PoolPlacementContext<'a> {
+    nodes: &'a [Node],
+    statuses: &'a [NodeStatus],
+    candidates: &'a [String],
+    gpus: &'a [u32],
+}
+
+fn apply_memory_limit_to_statuses(
+    statuses: &[NodeStatus],
+    limit: Option<MemoryLimit>,
+) -> Vec<NodeStatus> {
+    let mut adjusted = statuses.to_vec();
+    let Some(limit) = limit else {
+        return adjusted;
+    };
+    for status in &mut adjusted {
+        for gpu in &mut status.gpus {
+            let cap = match limit {
+                MemoryLimit::Bytes(bytes) => Some(bytes),
+                MemoryLimit::Fraction(fraction) => {
+                    Some((gpu.memory_total as f64 * fraction).floor() as u64)
+                }
+                MemoryLimit::Reserve(_) => None,
+            };
+            if let Some(cap) = cap {
+                gpu.memory_free = gpu.memory_free.min(cap);
+            }
+        }
+    }
+    adjusted
+}
+
+fn choose_pool_deployment(
+    mut candidates: Vec<runtime_core::DeploymentCapabilities>,
+    requested_tp: Option<u32>,
+    options: &runtime_core::LoadOptions,
+    pool: Option<&PoolPlacementContext<'_>>,
+) -> Result<Option<String>, Failure> {
+    if let Some(tp) = requested_tp {
+        candidates.retain(|c| c.tensor_parallel == tp);
+    }
+    if candidates.len() <= 1 {
+        if let Some(only) = candidates.first()
+            && options.mtp_draft_tokens == Some(0)
+            && !only.has_decode_graph
+        {
+            return Err(format!(
+                "{}: does not include non-speculative decode graphs (re-export with --include-no-mtp)",
+                only.deployment_id
+            )
+            .into());
+        }
+        return Ok(None);
+    }
+    let mut cap_rejections = Vec::new();
+    let mut capable = Vec::new();
+    for cand in candidates {
+        match cand.check_requested_capabilities(options) {
+            Ok(()) => capable.push(cand),
+            Err(reason) => cap_rejections.push(reason),
+        }
+    }
+    if capable.is_empty() {
+        return Err(format!(
+            "no deployment in core satisfies the requested serving capabilities ({})",
+            cap_rejections.join("; ")
+        )
+        .into());
+    }
+    capable.sort_by(|a, b| a.structural_rank().cmp(&b.structural_rank()));
+    let Some(pool) = pool else {
+        return Ok(Some(capable[0].deployment_id.clone()));
+    };
+    let names: Vec<String> = pool.nodes.iter().map(|n| n.name.clone()).collect();
+    let constraints = plan::Constraints {
+        nodes: pool.candidates.to_vec(),
+        gpus: pool.gpus.to_vec(),
+    };
+    let adjusted_statuses = apply_memory_limit_to_statuses(pool.statuses, options.memory_limit);
+    let mut failures = Vec::new();
+    for cand in &capable {
+        if let Some(pool_limit) = options.pool_vram_limit
+            && let MemoryLimit::Bytes(cap) = pool_limit.0
+            && let Some((rank, min_pool)) = cand.ranks.iter().find_map(|r| {
+                let min_pool =
+                    runtime_core::DeploymentCapabilities::min_device_pool_bytes(r).ok()?;
+                (cap < min_pool).then_some((r.rank, min_pool))
+            })
+        {
+            failures.push(format!(
+                "{}: rank {rank} device pool requires >= {}, --pool-vram allows {}",
+                cand.deployment_id,
+                gib(min_pool),
+                gib(cap),
+            ));
+            continue;
+        }
+        let multi_host = cand.cluster_world.is_some();
+        let local_ranks = if multi_host { 1 } else { cand.ranks.len().max(1) };
+        let host_mapped_total = if multi_host {
+            0
+        } else {
+            cand.ranks
+                .iter()
+                .fold(0u64, |acc, r| acc.saturating_add(r.fixed_mapped_host_bytes))
+        };
+        let async_host_ram = match options.pool_ram_limit.map(|limit| limit.0) {
+            Some(MemoryLimit::Bytes(bytes)) => (bytes, bytes),
+            _ => (0, 0),
+        };
+        let mut rank_bytes = Vec::with_capacity(cand.ranks.len());
+        let mut sizing_error = None;
+        for r in &cand.ranks {
+            let mapped = if multi_host {
+                r.fixed_mapped_host_bytes
+            } else {
+                host_mapped_total
+            };
+            match cand.min_discrete_rank_device_bytes(
+                r,
+                options,
+                local_ranks,
+                mapped,
+                async_host_ram,
+            ) {
+                Ok(bytes) => rank_bytes.push(bytes),
+                Err(err) => {
+                    sizing_error = Some(err.to_string());
+                    break;
+                }
+            }
+        }
+        if let Some(err) = sizing_error {
+            failures.push(format!("{}: {err}", cand.deployment_id));
+            continue;
+        }
+        let reserve_bytes = match options.memory_limit {
+            None => cand.serving_headroom_bytes(),
+            Some(MemoryLimit::Reserve(reserve)) => reserve,
+            Some(_) => 0,
+        };
+        let needs = plan::Needs {
+            revision: super::gpu::core_revision(
+                &cand.hardware_identity,
+                cand.architecture[0],
+                cand.architecture[1],
+            ),
+            multi_host,
+            rank_bytes,
+            reserve_bytes,
+            complete_directory: String::new(),
+            rank_directories: vec![String::new(); cand.ranks.len()],
+            source_node: None,
+        };
+        match plan::plan(&needs, &names, &adjusted_statuses, &constraints) {
+            Ok(_) => return Ok(Some(cand.deployment_id.clone())),
+            Err(err) => failures.push(format!("{}: {err}", cand.deployment_id)),
+        }
+    }
+    let mut reasons = cap_rejections;
+    reasons.extend(failures);
+    Err(format!(
+        "no deployment in core fits the target pool ({})",
+        reasons.join("; ")
+    )
+    .into())
+}
+
+/// For multi-deployment payload cores with multiple deployments at the same tensor-parallel size,
+/// evaluate candidate deployments in pure structural residency order (`resident` before pooled
+/// offload) against the queried pool statuses and serving options.
+fn select_pool_deployment(
+    primary: &Path,
+    args: &crate::cli::Run,
+    pool: Option<&PoolPlacementContext<'_>>,
+) -> Result<Option<String>, Failure> {
+    if !matches!(
+        runtime_core::NativeResources::core_format(primary),
+        Ok(runtime_core::CoreFormat::Payload)
+    ) {
+        return Ok(None);
+    }
+    let profiles = crate::trust::publishers(
+        &args.publisher_keys,
+        true,
+        crate::environment::home_directory,
+    )
+    .map_err(|e| e.to_string())?;
+    let Ok(candidates) = runtime_core::VerifiedCore::deployment_capabilities(primary, &profiles, None)
+    else {
+        return Ok(None);
+    };
+    let requested_tp = args.hub.tensor_parallel.first().copied();
+    let options = args.load_options();
+    choose_pool_deployment(candidates, requested_tp, &options, pool)
+}
+
 /// Verify a core and obtain publisher acceptance as `flare run` does.
 fn verify(
     primary: &Path,
     args: &crate::cli::Run,
     origin: Option<&str>,
     metadata_only: bool,
+    deployment_id: Option<&str>,
 ) -> Result<(AuthorizedCore, Publisher), Failure> {
     let mut progress = StartupProgress::silent();
     let loaded = if metadata_only {
-        crate::trust::load_metadata(primary, args, &mut progress, origin)
+        crate::trust::load_metadata_deployment(primary, args, &mut progress, origin, deployment_id)
     } else {
-        crate::trust::load(primary, args, &mut progress, origin)
+        crate::trust::load_deployment(primary, args, &mut progress, origin, deployment_id)
     };
     loaded.map_err(|e| Failure::from(e.to_string()))
 }
@@ -2572,6 +2794,7 @@ fn describe(
     let identity = authorized.identity().map_err(|e| e.to_string())?;
     let envelope_digest = authorized.envelope_digest();
     let tensor_parallel = (identity.tensor_parallel > 0).then_some(identity.tensor_parallel);
+    let deployment_id = authorized.deployment_id().map(str::to_owned);
     let needs = CoreNeeds {
         revision: super::gpu::core_revision(
             &identity.hardware,
@@ -2648,6 +2871,7 @@ fn describe(
         export,
         envelope_digest,
         tensor_parallel,
+        deployment_id,
         files,
         ranks,
         needs,
@@ -3131,6 +3355,7 @@ mod tests {
             export: "export".into(),
             envelope_digest: [0u8; 32],
             tensor_parallel: None,
+            deployment_id: None,
             files: vec![CoreEntry {
                 name: "model.safetensors".into(),
                 size: bytes.len() as u64,
@@ -4121,6 +4346,7 @@ mod tests {
             export: "export-758".into(),
             envelope_digest: [0u8; 32],
             tensor_parallel: None,
+            deployment_id: None,
             files: vec![
                 CoreEntry {
                     name: "model.safetensors".into(),
@@ -4408,6 +4634,7 @@ mod tests {
                 }),
                 envelope_digest: [0u8; 32],
                 tensor_parallel: None,
+                deployment_id: None,
             },
             members: vec![
                 Member {
@@ -4561,6 +4788,7 @@ mod tests {
                 }),
                 envelope_digest: [0u8; 32],
                 tensor_parallel: None,
+                deployment_id: None,
             },
             members: vec![
                 Member {
@@ -4734,6 +4962,7 @@ mod tests {
                 }),
                 envelope_digest: [0u8; 32],
                 tensor_parallel: None,
+                deployment_id: None,
             },
             members: vec![
                 Member {
@@ -4792,5 +5021,201 @@ mod tests {
         drop(stop_source);
         assert_eq!(err.to_string(), "simulated source io error");
         assert_eq!(calls.load(Ordering::Acquire), 1);
+    }
+
+    #[test]
+    fn choose_pool_deployment_checks_draft_depth_decode_sizing_and_failures() {
+        const GIB_U64: u64 = 1 << 30;
+        const MIB_U64: u64 = 1 << 20;
+
+        let make_cap = |id: &str,
+                        fixed_gib: u64,
+                        pooled: bool,
+                        has_decode: bool|
+         -> runtime_core::DeploymentCapabilities {
+            runtime_core::DeploymentCapabilities {
+                index: 0,
+                deployment_id: id.into(),
+                hardware_identity: "gb202".into(),
+                architecture: [12, 0],
+                tensor_parallel: 1,
+                cluster_world: None,
+                has_device_pool: pooled,
+                has_async_transfers: pooled,
+                has_external_extents: pooled,
+                has_mapped_host_weights: false,
+                max_active: 16,
+                speculative_widths: vec![1, 6],
+                max_draft_tokens: 5,
+                has_decode_graph: has_decode,
+                spec_state_rows_per_request: 1,
+                plain_state_rows_per_request: 1,
+                max_sequence_tokens: 262_144,
+                page_tokens: 64,
+                reserve_bytes: 2 * GIB_U64,
+                ranks: vec![runtime_core::RankMemoryProfile {
+                    rank: 0,
+                    fixed_device_bytes: fixed_gib * GIB_U64,
+                    fixed_mapped_host_bytes: 64 * MIB_U64,
+                    device_pools: if pooled {
+                        vec![runtime_core::DevicePoolBounds {
+                            min_bytes: 338 * MIB_U64,
+                            max_bytes: 64 * GIB_U64,
+                            alignment: 2 * MIB_U64,
+                        }]
+                    } else {
+                        vec![]
+                    },
+                    kv_page_unit_bytes: 128 * 1024,
+                    kv_page_alignment: 2 * MIB_U64,
+                    kv_page_maximum: 65536,
+                    state_row_unit_bytes: 128 * MIB_U64,
+                    state_row_alignment: 2 * MIB_U64,
+                    state_row_maximum: 256,
+                    async_channels: if pooled {
+                        vec![(4096, 64 * GIB_U64)]
+                    } else {
+                        vec![]
+                    },
+                    has_external_extents: pooled,
+                }],
+            }
+        };
+
+        let make_pool = |free_gib: u64, total_gib: u64| -> (Vec<Node>, Vec<NodeStatus>) {
+            let nodes = vec![Node {
+                name: "node0".into(),
+                fingerprint: "fp0".into(),
+                public_key: String::new(),
+                address: "127.0.0.1:9000".into(),
+            }];
+            let statuses = vec![NodeStatus {
+                fingerprint: "fp0".into(),
+                free_bytes: 500 * GIB_U64,
+                controllers_revision: 1,
+                group: None,
+                groups: vec![],
+                gpus: vec![GpuStatus {
+                    index: 0,
+                    uuid: "GPU-00000000-0000-0000-0000-000000000000".into(),
+                    name: "RTX PRO 6000".into(),
+                    revision: "gb202".into(),
+                    memory_total: total_gib * GIB_U64,
+                    memory_free: free_gib * GIB_U64,
+                    group: None,
+                }],
+                gpus_error: None,
+                cores: vec![],
+                address_toward: None,
+            }];
+            (nodes, statuses)
+        };
+
+        let resident = make_cap("dep-resident", 69, false, false);
+        let pooled = make_cap("dep-pooled", 6, true, false);
+        let (nodes_96, statuses_96) = make_pool(94, 96);
+        let ctx_96 = PoolPlacementContext {
+            nodes: &nodes_96,
+            statuses: &statuses_96,
+            candidates: &[],
+            gpus: &[],
+        };
+
+        // `--mtp-draft-tokens 5` matches `max_draft_tokens == 5` (width 6 = draft + 1).
+        let opts_draft5 = runtime_core::LoadOptions {
+            mtp_draft_tokens: Some(5),
+            ..Default::default()
+        };
+        assert_eq!(
+            choose_pool_deployment(
+                vec![pooled.clone(), resident.clone()],
+                Some(1),
+                &opts_draft5,
+                Some(&ctx_96),
+            )
+            .unwrap(),
+            Some("dep-resident".into())
+        );
+
+        // `--mtp-draft-tokens 0` rejects MTP-only deployments (both multi- and single-deployment).
+        let opts_draft0 = runtime_core::LoadOptions {
+            mtp_draft_tokens: Some(0),
+            ..Default::default()
+        };
+        let multi_err = choose_pool_deployment(
+            vec![resident.clone(), pooled.clone()],
+            Some(1),
+            &opts_draft0,
+            Some(&ctx_96),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(multi_err.contains("--include-no-mtp"), "{multi_err}");
+        let single_err = choose_pool_deployment(
+            vec![resident.clone()],
+            Some(1),
+            &opts_draft0,
+            Some(&ctx_96),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(single_err.contains("--include-no-mtp"), "{single_err}");
+
+        // 72 GiB free covers `fixed_device_bytes (69 GiB) + reserve (2 GiB) = 71 GiB`,
+        // but fails once state rows + KV cache + overhead (~4.8 GiB) are included -> picks pooled.
+        let (nodes_72, statuses_72) = make_pool(72, 96);
+        let ctx_72 = PoolPlacementContext {
+            nodes: &nodes_72,
+            statuses: &statuses_72,
+            candidates: &[],
+            gpus: &[],
+        };
+        assert_eq!(
+            choose_pool_deployment(
+                vec![resident.clone(), pooled.clone()],
+                Some(1),
+                &runtime_core::LoadOptions::default(),
+                Some(&ctx_72),
+            )
+            .unwrap(),
+            Some("dep-pooled".into())
+        );
+
+        // `--memory-limit 32G` on a 96 GiB pool GPU routes to pooled instead of resident.
+        let opts_32g = runtime_core::LoadOptions {
+            memory_limit: Some(MemoryLimit::Bytes(32 * GIB_U64)),
+            ..Default::default()
+        };
+        assert_eq!(
+            choose_pool_deployment(
+                vec![resident.clone(), pooled.clone()],
+                Some(1),
+                &opts_32g,
+                Some(&ctx_96),
+            )
+            .unwrap(),
+            Some("dep-pooled".into())
+        );
+
+        // When every candidate fails placement (4 GiB free), return an error naming both.
+        let (nodes_4, statuses_4) = make_pool(4, 32);
+        let ctx_4 = PoolPlacementContext {
+            nodes: &nodes_4,
+            statuses: &statuses_4,
+            candidates: &[],
+            gpus: &[],
+        };
+        let fail_err = choose_pool_deployment(
+            vec![resident, pooled],
+            Some(1),
+            &runtime_core::LoadOptions::default(),
+            Some(&ctx_4),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            fail_err.contains("dep-resident") && fail_err.contains("dep-pooled"),
+            "{fail_err}"
+        );
     }
 }
