@@ -5,6 +5,7 @@
 """Bind single-device compiled forwards to a tensor-parallel rank's CUDA ordinal."""
 
 import ast
+import re
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import replace
@@ -13,6 +14,30 @@ import torch
 
 _DEVICE = ContextVar("flare_compiled_device", default=None)
 _FREEZE_TUNING = ContextVar("flare_compiled_tuning_winners", default=False)
+
+# Non-backtracking marker scan for generated Inductor modules: matches only triple-quoted
+# string openers (so string bodies are skipped without regex backtracking) and the five
+# call prefixes that carry CUDA device ordinals or nested Triton kernel sources.
+_DEVICE_MARKERS = re.compile(
+    r"(?P<tstr>'''|\"\"\")"
+    r"|(?P<triton>\basync_compile\.triton\s*\()"
+    r"|(?P<call>\b(?:torch\.cuda\.(?:set_device|_DeviceGuard)|get_raw_stream|DeviceProperties)\s*\()"
+)
+_TRITON_ASSIGN_MARKERS = re.compile(
+    r"(?P<tstr>'''|\"\"\")"
+    r"|(?P<triton>\basync_compile\.triton\s*\()"
+)
+_LINE_GUARD = re.compile(
+    r"#[^\n]*"
+    r"|'(?:\\.|[^'\\\n])*'|\"(?:\\.|[^\"\\\n])*\""
+)
+_SKIP_EXPR = re.compile(
+    r"#[^\n]*"
+    r"|'''|\"\"\""
+    r"|'(?:\\.|[^'\\\n])*'|\"(?:\\.|[^\"\\\n])*\""
+    r"|[()]"
+)
+_SIMPLE_INT_CALL = re.compile(r"(\d+)\s*\)$")
 
 
 @contextmanager
@@ -44,49 +69,199 @@ def restore_prepared_device(kind, state):
     return value
 
 
-def _device_source(source, original, target, kernel_keys=None):
-    tree = ast.parse(source)
-    lines = source.splitlines(keepends=True)
+def _in_line_comment_or_string(source, pos):
+    line_start = source.rfind("\n", 0, pos) + 1
+    for match in _LINE_GUARD.finditer(source, line_start):
+        if match.start() >= pos:
+            return False
+        if match.end() > pos:
+            return True
+    return False
+
+
+def _find_triple_string_end(source, start, quote):
+    pos = start + 3
+    while True:
+        idx = source.find(quote, pos)
+        if idx < 0:
+            raise SyntaxError("unterminated triple-quoted string in compiled forward source")
+        backslashes = 0
+        cursor = idx - 1
+        while cursor >= start + 3 and source[cursor] == "\\":
+            backslashes += 1
+            cursor -= 1
+        if backslashes % 2 == 0:
+            return idx + 3
+        pos = idx + 1
+
+
+def _find_call_end(source, open_paren):
+    depth = 1
+    pos = open_paren + 1
+    n = len(source)
+    while pos < n:
+        match = _SKIP_EXPR.search(source, pos)
+        if match is None:
+            break
+        token = match.group(0)
+        if token in ("'''", '"""'):
+            pos = _find_triple_string_end(source, match.start(), token)
+            continue
+        if token == "(":
+            depth += 1
+        elif token == ")":
+            depth -= 1
+            if depth == 0:
+                return match.end()
+        pos = match.end()
+    raise SyntaxError("unclosed call in compiled forward source")
+
+
+def _line_byte_offsets(source):
     offsets, offset = [], 0
-    for line in lines:
+    for line in source.splitlines(keepends=True):
         offsets.append(offset)
         offset += len(line.encode())
-    replacements = []
+    return offsets
 
-    def replace(node, value):
-        start = offsets[node.lineno - 1] + node.col_offset
-        end = offsets[node.end_lineno - 1] + node.end_col_offset
-        replacements.append((start, end, value.encode()))
 
-    for node in ast.walk(tree):
-        if not isinstance(node, ast.Call):
+def _iter_triton_assignments(source):
+    """Yield `(target_name, kernel_source)` for every `name = async_compile.triton(...)` assignment."""
+    if "async_compile.triton" not in source:
+        return
+    pos, n = 0, len(source)
+    while pos < n:
+        match = _TRITON_ASSIGN_MARKERS.search(source, pos)
+        if match is None:
+            break
+        if match.lastgroup == "tstr":
+            if _in_line_comment_or_string(source, match.start()):
+                pos = match.start() + 1
+                continue
+            pos = _find_triple_string_end(source, match.start(), match.group(0))
             continue
-        name = ast.unparse(node.func)
-        if name in ("torch.cuda.set_device", "torch.cuda._DeviceGuard", "get_raw_stream"):
-            if len(node.args) != 1 or not isinstance(node.args[0], ast.Constant) or node.args[0].value != original:
-                raise ValueError(f"unsupported compiled CUDA device binding: {ast.unparse(node)}")
-            replace(node.args[0], str(target))
-        elif name == "DeviceProperties":
-            for keyword in node.keywords:
-                if keyword.arg == "index":
-                    if not isinstance(keyword.value, ast.Constant) or keyword.value.value != original:
-                        raise ValueError("compiled kernel spans multiple CUDA devices")
-                    replace(keyword.value, str(target))
-        elif name == "async_compile.triton":
+        if _in_line_comment_or_string(source, match.start()):
+            pos = match.end()
+            continue
+        line_start = source.rfind("\n", 0, match.start()) + 1
+        call_end = _find_call_end(source, match.end() - 1)
+        stmt = source[line_start:call_end].lstrip()
+        parsed = ast.parse(stmt).body
+        if (len(parsed) == 1 and isinstance(parsed[0], ast.Assign)
+                and isinstance(parsed[0].value, ast.Call)
+                and ast.unparse(parsed[0].value.func) == "async_compile.triton"):
+            node = parsed[0]
+            if len(node.targets) != 1 or not isinstance(node.targets[0], ast.Name):
+                raise ValueError("unsupported generated Inductor kernel assignment")
+            yield node.targets[0].id, ast.literal_eval(node.value.args[1])
+        pos = call_end
+
+
+def _device_source(source, original, target, kernel_keys=None):
+    if (
+        "async_compile.triton" not in source
+        and "set_device" not in source
+        and "_DeviceGuard" not in source
+        and "get_raw_stream" not in source
+        and "DeviceProperties" not in source
+    ):
+        return source
+    parts, pos, n = [], 0, len(source)
+    orig_str, target_str = str(original), str(target)
+    while pos < n:
+        match = _DEVICE_MARKERS.search(source, pos)
+        if match is None:
+            parts.append(source[pos:])
+            break
+        kind = match.lastgroup
+        if kind == "tstr":
+            if _in_line_comment_or_string(source, match.start()):
+                parts.append(source[pos:match.start() + 1])
+                pos = match.start() + 1
+                continue
+            end = _find_triple_string_end(source, match.start(), match.group(0))
+            parts.append(source[pos:end])
+            pos = end
+            continue
+        call_start = match.start()
+        if _in_line_comment_or_string(source, call_start):
+            parts.append(source[pos:match.end()])
+            pos = match.end()
+            continue
+        open_paren = match.end() - 1
+        # Fast path for single-integer device calls such as `get_raw_stream(0)`.
+        if kind == "call" and not source.startswith("DeviceProperties", call_start):
+            close = source.find(")", open_paren + 1)
+            if close > open_paren:
+                inner = source[open_paren + 1:close].strip()
+                if inner.isdigit() and "(" not in inner and "\n" not in inner:
+                    if inner != orig_str:
+                        raise ValueError(
+                            f"unsupported compiled CUDA device binding: {source[call_start:close + 1]}"
+                        )
+                    if original == target:
+                        parts.append(source[pos:close + 1])
+                    else:
+                        arg_start = source.index(inner, open_paren + 1, close)
+                        parts.append(source[pos:arg_start])
+                        parts.append(target_str)
+                        parts.append(source[arg_start + len(inner):close + 1])
+                    pos = close + 1
+                    continue
+        call_end = _find_call_end(source, open_paren)
+        call_src = source[call_start:call_end]
+        node = ast.parse(call_src, mode="eval").body
+        if not isinstance(node, ast.Call):
+            parts.append(source[pos:call_end])
+            pos = call_end
+            continue
+        if kind == "triton":
             from torch._inductor.async_compile import CompiledTritonKernels
 
             kernel = node.args[1]
             rebound = _device_source(kernel.value, original, target)
             if kernel_keys is not None:
                 kernel_keys[CompiledTritonKernels.key(kernel.value)] = CompiledTritonKernels.key(rebound)
-            replace(kernel, repr(rebound))
-    data = source.encode()
-    parts, offset = [], 0
-    for start, end, value in sorted(replacements):
-        parts.extend((data[offset:start], value))
-        offset = end
-    parts.append(data[offset:])
-    return b"".join(parts).decode()
+            offsets = _line_byte_offsets(call_src)
+            data = call_src.encode()
+            start = offsets[kernel.lineno - 1] + kernel.col_offset
+            end = offsets[kernel.end_lineno - 1] + kernel.end_col_offset
+            rebuilt = (data[:start] + repr(rebound).encode() + data[end:]).decode()
+        else:
+            name = ast.unparse(node.func)
+            offsets = _line_byte_offsets(call_src)
+            replacements = []
+            if name in ("torch.cuda.set_device", "torch.cuda._DeviceGuard", "get_raw_stream"):
+                if len(node.args) != 1 or not isinstance(node.args[0], ast.Constant) or node.args[0].value != original:
+                    raise ValueError(f"unsupported compiled CUDA device binding: {ast.unparse(node)}")
+                arg = node.args[0]
+                replacements.append((
+                    offsets[arg.lineno - 1] + arg.col_offset,
+                    offsets[arg.end_lineno - 1] + arg.end_col_offset,
+                    target_str.encode(),
+                ))
+            elif name == "DeviceProperties":
+                for keyword in node.keywords:
+                    if keyword.arg == "index":
+                        if not isinstance(keyword.value, ast.Constant) or keyword.value.value != original:
+                            raise ValueError("compiled kernel spans multiple CUDA devices")
+                        val = keyword.value
+                        replacements.append((
+                            offsets[val.lineno - 1] + val.col_offset,
+                            offsets[val.end_lineno - 1] + val.end_col_offset,
+                            target_str.encode(),
+                        ))
+            data = call_src.encode()
+            sub, sub_off = [], 0
+            for start, end, value in sorted(replacements):
+                sub.extend((data[sub_off:start], value))
+                sub_off = end
+            sub.append(data[sub_off:])
+            rebuilt = b"".join(sub).decode()
+        parts.append(source[pos:call_start])
+        parts.append(rebuilt)
+        pos = call_end
+    return "".join(parts)
 
 
 def _freeze_tuning_winners(bundle):
