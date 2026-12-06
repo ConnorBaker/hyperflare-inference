@@ -215,10 +215,6 @@
     prefix-cache-offload.md section 4 must hold before derived host-store
     defaults are implemented.
 
-[ ] Add a fault-injection test across rank processes for sharded-store partial
-    failure: when one rank fails a store, rank zero unlinks the other ranks'
-    files. Only the bookkeeping has unit coverage.
-
 [ ] Qualify two Flare instances sharing a compressed pool namespace across
     heterogeneous `cpu` and `gpu` modes. Put a packed checkpoint from one
     instance and restore it through the other after arena release, comparing
