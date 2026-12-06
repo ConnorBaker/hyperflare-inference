@@ -1324,7 +1324,6 @@ impl RequestScheduler {
             .count()
     }
     /// Whether requests, transfers, or retirement fences may release admission resources.
-    #[cfg(feature = "server")]
     pub(crate) fn resources_in_flight(&self) -> bool {
         self.slots.iter().any(|slot| slot.request.is_some() || slot.retiring)
             || !self.cache.pending_retirement().is_empty()
@@ -1672,7 +1671,7 @@ impl RequestScheduler {
                 "prompt logprobs are not available in this model core"));
         }
         let lookup = if spec.prompt_logprobs {
-            Lookup { checkpoint: None, consumed_tokens: 0, pages: Vec::new(), snapshot: None }
+            Lookup::default()
         } else { self.cache.lookup(&history)? };
         Ok(AdmissionPlan {
             history,
@@ -1797,6 +1796,15 @@ impl RequestScheduler {
         } {
             if let Some(id) = pinned {
                 self.cache.unpin(id)?;
+                // A short prefix can pin more shared KV storage than it saves.
+                // When no other work can release storage, try a cold reservation.
+                if inbound.is_none()
+                    && matches!(error, crate::Error::Admission(crate::AdmissionError::Capacity(_)))
+                    && !self.resources_in_flight()
+                {
+                    let cold = AdmissionPlan { history, lookup: Lookup::default(), core_parameters };
+                    return self.admit_planned_with_checkpoint_accounting(spec, cold, None, accounting);
+                }
             }
             return Err(error);
         }
