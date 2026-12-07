@@ -202,6 +202,7 @@ pub struct RunOptions {
     pub roce_ring: bool,
     pub transfer_streams: Option<u8>,
     pub roce_chain: bool,
+    pub roce_proxy: bool,
     /// An executable to upload; absent means each node uses its installed agent executable.
     pub executable: Option<PathBuf>,
     /// Return once every rank has started instead of following the group.
@@ -228,6 +229,44 @@ pub struct LaunchOptions {
     pub stage_only: bool,
     /// Serve over a chain in rank order (exclusive with roce_ring).
     pub roce_chain: bool,
+    /// Use host CPU proxy relaying for `roce_ring` or `roce_chain` instead of hardware hairpin.
+    pub roce_proxy: bool,
+}
+
+fn validate_roce_proxy(roce_ring: bool, roce_chain: bool, roce_proxy: bool) -> Result<(), Failure> {
+    if roce_proxy && !roce_ring && !roce_chain {
+        return Err("--roce-proxy requires --roce-ring or --roce-chain".into());
+    }
+    Ok(())
+}
+
+fn validate_roce_group(
+    multi_host: bool,
+    world: usize,
+    roce_ring: bool,
+    roce_chain: bool,
+    roce_proxy: bool,
+    stage_only: bool,
+    requires_closed_ring_proxy: bool,
+) -> Result<(), Failure> {
+    validate_roce_proxy(roce_ring, roce_chain, roce_proxy)?;
+    if roce_ring || roce_chain {
+        if !multi_host || !(2..=16).contains(&world) {
+            return Err(
+                "--roce-ring and --roce-chain require a multi-host core with 2..16 ranks".into(),
+            );
+        }
+    }
+    if !stage_only && multi_host {
+        let shape = crate::cluster::Shape::from_flags(roce_ring, roce_chain, roce_proxy);
+        shape
+            .validate_serving_world(world)
+            .map_err(|e| e.to_string())?;
+        shape
+            .validate_serving_collectives(requires_closed_ring_proxy)
+            .map_err(|e| e.to_string())?;
+    }
+    Ok(())
 }
 
 /// A `flare orbit run` core argument.
@@ -277,6 +316,9 @@ pub struct CoreNeeds {
     pub rank_bytes: Vec<u64>,
     /// Bytes the serving contract reserves on every GPU beyond the allocations.
     pub reserve_bytes: u64,
+    /// True when any captured graph invokes closed-ring 1-hop RoCE collectives requiring
+    /// `--roce-ring --roce-proxy` (`Shape::Ring`).
+    pub requires_closed_ring_proxy: bool,
 }
 
 /// A verified core and what each member reads of it: one member per host of a multi-host
@@ -737,8 +779,14 @@ impl Controller {
         let mut serving = spec.as_ref().map_or_else(Vec::new, |s| s.serving.clone());
         serving.extend(options.serving.iter().cloned());
         // RoCE shape lives in Grant's dedicated booleans; strip any legacy flags saved in
-        // `spec.serving` so overriding `--roce-ring` <-> `--roce-chain` never conflicts.
-        serving.retain(|arg| arg != "--roce-ring" && arg != "--roce-chain");
+        // `spec.serving` so overriding `--roce-ring`, `--roce-chain`, `--roce-hairpin`, and
+        // `--roce-proxy` never conflicts.
+        serving.retain(|arg| {
+            arg != "--roce-ring"
+                && arg != "--roce-chain"
+                && arg != "--roce-proxy"
+                && arg != "--roce-hairpin"
+        });
         // Keep only the last `--tensor-parallel` so CLI overrides replace a saved group's value
         // rather than appending into clap's `Vec<u32>`, and feed it to `resolve_core` when the
         // command line omitted it.
@@ -761,13 +809,29 @@ impl Controller {
         }
         let mut rank_zero = spec.as_ref().map_or_else(Vec::new, |s| s.rank_zero.clone());
         rank_zero.extend(options.rank_zero.iter().cloned());
-        // An explicit shape on the command line replaces the saved one; otherwise the saved shape holds.
-        let (roce_ring, roce_chain) = if options.roce_ring || options.roce_chain {
-            (options.roce_ring, options.roce_chain)
-        } else {
-            spec.as_ref()
-                .map_or((false, false), |s| (s.roce_ring, s.roce_chain))
+        // Validate any saved GroupSpec combination before applying CLI overrides.
+        let saved_shape = match spec.as_ref() {
+            Some(s) => Some(crate::cluster::Shape::from_persisted(
+                s.roce_ring,
+                s.roce_chain,
+                s.roce_hairpin,
+            )?),
+            None => None,
         };
+        // An explicit shape on the command line replaces the saved one; otherwise the saved shape holds.
+        let (roce_ring, roce_chain, roce_proxy) = if options.roce_ring || options.roce_chain {
+            (options.roce_ring, options.roce_chain, options.roce_proxy)
+        } else if options.roce_proxy {
+            let (ring, chain) = spec
+                .as_ref()
+                .map_or((false, false), |s| (s.roce_ring, s.roce_chain));
+            (ring, chain, true)
+        } else if let (Some(s), Some(shape)) = (spec.as_ref(), saved_shape) {
+            (s.roce_ring, s.roce_chain, shape.relays())
+        } else {
+            (false, false, false)
+        };
+        validate_roce_proxy(roce_ring, roce_chain, roce_proxy)?;
         let transfer_streams = options
             .transfer_streams
             .or_else(|| spec.as_ref().and_then(|s| s.transfer_streams));
@@ -875,6 +939,15 @@ impl Controller {
                 Some(&pool_ctx),
             )?
         };
+        validate_roce_group(
+            resolved.needs.multi_host,
+            resolved.ranks.len(),
+            roce_ring,
+            roce_chain,
+            roce_proxy,
+            false,
+            resolved.needs.requires_closed_ring_proxy,
+        )?;
         if repository {
             statuses = all(parallel(&nodes, |_, node| self.query_status(node, None)))?;
         }
@@ -937,6 +1010,8 @@ impl Controller {
                 roce_ring,
                 transfer_streams,
                 roce_chain,
+                roce_hairpin: crate::cluster::Shape::from_flags(roce_ring, roce_chain, roce_proxy)
+                    .is_hairpin(),
                 executable: options
                     .executable
                     .as_deref()
@@ -982,6 +1057,7 @@ impl Controller {
                 transfer_streams,
                 stage_only: false,
                 roce_chain,
+                roce_proxy,
             },
         )?;
         eprintln!(
@@ -1030,6 +1106,7 @@ impl Controller {
             stage_only: true,
             roce_ring: run_args.roce_ring,
             roce_chain: run_args.roce_chain,
+            roce_proxy: run_args.roce_proxy,
             transfer_streams,
             ..LaunchOptions::default()
         };
@@ -1362,13 +1439,15 @@ impl Controller {
                 format!("{} placements for {world} ranks", options.placements.len()).into(),
             );
         }
-        if (options.roce_ring || options.roce_chain)
-            && !(core.needs.multi_host && (2..=16).contains(&world))
-        {
-            return Err(
-                "--roce-ring and --roce-chain require a multi-host core with 2..16 ranks".into(),
-            );
-        }
+        validate_roce_group(
+            core.needs.multi_host,
+            world,
+            options.roce_ring,
+            options.roce_chain,
+            options.roce_proxy,
+            options.stage_only,
+            core.needs.requires_closed_ring_proxy,
+        )?;
         // Parallel streams require the signed fabric plan. A transfer from a source outside the
         // fabric membership, such as rank zero reading its own node-held core, uses one
         // stream over the agent session.
@@ -1387,6 +1466,9 @@ impl Controller {
         let opened = parallel(nodes, |rank, node| {
             (|| -> Result<(Session, NodeStatus), Failure> {
                 let (mut session, hello) = self.node_session(node)?;
+                if !options.stage_only && (options.roce_ring || options.roce_chain) {
+                    hello.require_roce_hairpin()?;
+                }
                 if executable.is_none() && !options.stage_only {
                     let installed = hello.installed_executable()?;
                     eprintln!(
@@ -1434,6 +1516,12 @@ impl Controller {
             String::new()
         };
 
+        let roce_hairpin = crate::cluster::Shape::from_flags(
+            options.roce_ring,
+            options.roce_chain,
+            options.roce_proxy,
+        )
+        .is_hairpin();
         let (issued, expires) = grant_window();
         let transfer_fabric = if world > 1
             && (options.stage_only
@@ -1455,6 +1543,7 @@ impl Controller {
                 &records,
                 options.roce_ring,
                 options.roce_chain,
+                roce_hairpin,
                 switch_only,
             )?)
         } else {
@@ -1496,6 +1585,7 @@ impl Controller {
             transfer_fabric,
             single_host: !core.needs.multi_host,
             roce_chain: options.roce_chain,
+            roce_hairpin,
             issued,
             expires,
         };
@@ -3090,6 +3180,7 @@ fn describe(
         multi_host: cluster.is_some(),
         rank_bytes: rank_needs.iter().map(|r| r.device_bytes).collect(),
         reserve_bytes: runtime_core::reserve_bytes(authorized),
+        requires_closed_ring_proxy: runtime_core::core_requires_closed_ring_proxy(authorized),
     };
     let (world, export) = match cluster {
         Some((world, export)) => (world, export),
@@ -3675,6 +3766,7 @@ mod tests {
                 multi_host: true,
                 rank_bytes: vec![1 << 30, 1 << 30],
                 reserve_bytes: 0,
+                requires_closed_ring_proxy: false,
             },
             capabilities: None,
         };
@@ -3737,6 +3829,7 @@ mod tests {
                     transfer_streams: Some(8),
                     stage_only: false,
                     roce_chain: false,
+                    roce_proxy: false,
                 },
             )
             .unwrap();
@@ -4473,6 +4566,7 @@ mod tests {
             roce_ring: false,
             transfer_streams: None,
             roce_chain: false,
+            roce_hairpin: false,
             executable: None,
             publisher_keys: Vec::new(),
             trust_store: None,
@@ -4541,6 +4635,7 @@ mod tests {
             roce_ring: false,
             transfer_streams: None,
             roce_chain: false,
+            roce_hairpin: false,
             executable: None,
             publisher_keys: Vec::new(),
             trust_store: None,
@@ -4676,6 +4771,7 @@ mod tests {
                 multi_host: false,
                 rank_bytes: vec![1 << 30],
                 reserve_bytes: 0,
+                requires_closed_ring_proxy: false,
             },
             capabilities: None,
         };
@@ -4790,6 +4886,7 @@ mod tests {
                         free_bytes: 1 << 40,
                         executable: None,
                         download_progress: true,
+                        roce_hairpin: true,
                     };
                     if exchange_hello(&mut session, &hello).is_err() {
                         return;
@@ -4953,6 +5050,7 @@ mod tests {
             transfer_fabric: None,
             single_host: false,
             roce_chain: false,
+            roce_hairpin: false,
             issued: base_now,
             expires: first_expires,
         };
@@ -5107,6 +5205,7 @@ mod tests {
             transfer_fabric: None,
             single_host: false,
             roce_chain: false,
+            roce_hairpin: false,
             issued: 0,
             expires: 0,
         };
@@ -5281,6 +5380,7 @@ mod tests {
             transfer_fabric: None,
             single_host: false,
             roce_chain: false,
+            roce_hairpin: false,
             issued: 0,
             expires: 0,
         };
@@ -5886,6 +5986,7 @@ mod tests {
                 multi_host: false,
                 rank_bytes: vec![20 * GIB_U64],
                 reserve_bytes: 0,
+                requires_closed_ring_proxy: false,
             },
             capabilities: Some(mapped_disc.clone()),
         };
@@ -6279,5 +6380,427 @@ mod tests {
             select_pool_deployment(&primary, &run_args, Some(&ctx)).unwrap(),
             Some("gb202-tp1-pooled".into())
         );
+    }
+
+    #[test]
+    fn launch_rejects_legacy_v7_agent_without_roce_hairpin_capability() {
+        use super::super::PROTOCOL_VERSION;
+        use super::super::agent::{Hello, exchange_hello};
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let temp = tempfile::tempdir().unwrap();
+        let controller_key = Key::from_seed(&[91; 32]).unwrap();
+        let agent_key = Key::from_seed(&[92; 32]).unwrap();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap().to_string();
+        let stop = std::sync::Arc::new(AtomicBool::new(false));
+        let stop_thread = std::sync::Arc::clone(&stop);
+        let accept_thread = thread::spawn(move || {
+            let mut workers = Vec::new();
+            while let Ok((stream, _)) = listener.accept() {
+                if stop_thread.load(Ordering::Acquire) {
+                    drop(stream);
+                    break;
+                }
+                let key = Key::from_seed(&[92; 32]).unwrap();
+                workers.push(thread::spawn(move || {
+                    let Ok(mut session) = Session::accept(stream, &key) else {
+                        return;
+                    };
+                    let hello = Hello {
+                        version: PROTOCOL_VERSION,
+                        kind: "node".into(),
+                        name: "legacy-node".into(),
+                        public_key: key.public().to_hex(),
+                        controllers_revision: 1,
+                        free_bytes: 1 << 40,
+                        executable: Some("/bin/true".into()),
+                        download_progress: true,
+                        roce_hairpin: false,
+                    };
+                    let _ = exchange_hello(&mut session, &hello);
+                }));
+            }
+            for worker in workers {
+                let _ = worker.join();
+            }
+        });
+
+        let node0 = Node {
+            name: "legacy-node-0".into(),
+            fingerprint: agent_key.public().fingerprint(),
+            public_key: agent_key.public().to_hex(),
+            address: address.clone(),
+        };
+        let node1 = Node {
+            name: "legacy-node-1".into(),
+            fingerprint: agent_key.public().fingerprint(),
+            public_key: agent_key.public().to_hex(),
+            address: address.clone(),
+        };
+        let orbit = Orbit {
+            controllers: Some(super::super::agent::tests::record(&controller_key)),
+            node: vec![node0.clone(), node1.clone()],
+            cluster: BTreeMap::new(),
+            group: Vec::new(),
+        };
+        let controller = Controller::new(controller_key, orbit, temp.path().join("orbit.toml"));
+        let primary = temp.path().join("model.safetensors");
+        fs::write(&primary, b"core-bytes").unwrap();
+        let rank_files = vec![RankFile {
+            name: "model.safetensors".into(),
+            size: 10,
+            ranges: vec![(0, 10)],
+        }];
+        let core = ResolvedCore {
+            export: "export".into(),
+            envelope_digest: [0u8; 32],
+            tensor_parallel: None,
+            deployment_id: None,
+            files: vec![CoreEntry {
+                name: "model.safetensors".into(),
+                size: 10,
+            }],
+            ranks: vec![rank_files.clone(), rank_files],
+            publisher: Publisher {
+                name: "Test".into(),
+                namespace: "test-publisher".into(),
+                public_key: [1; 32],
+                development: false,
+            },
+            holder: Holder::Controller { primary },
+            needs: CoreNeeds {
+                revision: "gb10".into(),
+                multi_host: true,
+                rank_bytes: vec![1 << 20, 1 << 20],
+                reserve_bytes: 0,
+                requires_closed_ring_proxy: false,
+            },
+            capabilities: None,
+        };
+
+        for (roce_ring, roce_chain, roce_proxy) in [
+            (true, false, false),
+            (true, false, true),
+            (false, true, false),
+            (false, true, true),
+        ] {
+            let err = controller
+                .launch(
+                    "ring",
+                    &[node0.clone(), node1.clone()],
+                    &core,
+                    None,
+                    &LaunchOptions {
+                        name: "ring".into(),
+                        placements: vec![vec![], vec![]],
+                        roce_ring,
+                        roce_chain,
+                        roce_proxy,
+                        ..Default::default()
+                    },
+                )
+                .err()
+                .expect("legacy v7 agent must be rejected for ring/chain launches")
+                .to_string();
+            assert!(
+                err.contains("Grant.roce_hairpin"),
+                "ring={roce_ring} chain={roce_chain} proxy={roce_proxy}: {err}"
+            );
+        }
+
+        stop.store(true, Ordering::Release);
+        let _ = std::net::TcpStream::connect(&address);
+        let _ = accept_thread.join();
+    }
+
+    #[test]
+    fn ring_push_succeeds_against_legacy_v7_agent_without_roce_hairpin_capability() {
+        use super::super::PROTOCOL_VERSION;
+        use super::super::agent::{Hello, exchange_hello};
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let temp = tempfile::tempdir().unwrap();
+        let controller_key = Key::from_seed(&[93; 32]).unwrap();
+        let mut listeners = Vec::new();
+        let mut keys = Vec::new();
+        let mut nodes = Vec::new();
+        for rank in 0..2u8 {
+            let agent_key = Key::from_seed(&[94 + rank; 32]).unwrap();
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let address = listener.local_addr().unwrap().to_string();
+            nodes.push(Node {
+                name: format!("legacy-push-{rank}"),
+                fingerprint: agent_key.public().fingerprint(),
+                public_key: agent_key.public().to_hex(),
+                address,
+            });
+            listeners.push(listener);
+            keys.push(agent_key);
+        }
+        let stop = std::sync::Arc::new(AtomicBool::new(false));
+        let mut threads = Vec::new();
+        for (rank, (listener, seed_key)) in listeners.into_iter().zip(keys).enumerate() {
+            let stop_thread = std::sync::Arc::clone(&stop);
+            let seed_bytes = [94 + rank as u8; 32];
+            let node_name = format!("legacy-push-{rank}");
+            let pub_hex = seed_key.public().to_hex();
+            let fingerprint = seed_key.public().fingerprint();
+            let fabric_record = format!("d0 10.1.0.{}/24 -\n", rank + 1);
+            threads.push(thread::spawn(move || {
+                let mut workers = Vec::new();
+                while let Ok((stream, _)) = listener.accept() {
+                    if stop_thread.load(Ordering::Acquire) {
+                        drop(stream);
+                        break;
+                    }
+                    let key = Key::from_seed(&seed_bytes).unwrap();
+                    let name = node_name.clone();
+                    let public_key = pub_hex.clone();
+                    let fp = fingerprint.clone();
+                    let fabric = fabric_record.clone();
+                    workers.push(thread::spawn(move || {
+                        let Ok(mut session) = Session::accept(stream, &key) else {
+                            return;
+                        };
+                        let hello = Hello {
+                            version: PROTOCOL_VERSION,
+                            kind: "node".into(),
+                            name,
+                            public_key,
+                            controllers_revision: 1,
+                            free_bytes: 1 << 40,
+                            executable: Some("/bin/true".into()),
+                            download_progress: true,
+                            roce_hairpin: false,
+                        };
+                        if exchange_hello(&mut session, &hello).is_err() {
+                            return;
+                        }
+                        while let Ok((tag, _body)) = session.read_frame() {
+                            match tag {
+                                frame::STATUS => {
+                                    let body = serde_json::to_vec(&json!({
+                                        "fingerprint": fp,
+                                        "free_bytes": 1u64 << 40,
+                                        "controllers_revision": 1u64,
+                                        "group": null,
+                                        "gpus": [],
+                                        "groups": [],
+                                        "address_toward": "127.0.0.1",
+                                    }))
+                                    .unwrap();
+                                    let _ = session.write_frame(frame::OK, &body);
+                                }
+                                frame::FABRIC => {
+                                    let _ = session.write_frame(frame::OK, fabric.as_bytes());
+                                }
+                                frame::HAVE => {
+                                    let _ = session.write_frame(frame::OK, &[1]);
+                                }
+                                frame::TRANSFER => {
+                                    let body = serde_json::to_vec(
+                                        &json!({"received": 0, "verified": true}),
+                                    )
+                                    .unwrap();
+                                    let _ = session.write_frame(frame::OK, &body);
+                                }
+                                frame::RUN => {
+                                    panic!("stage_only push must never send RUN to legacy agent");
+                                }
+                                _ => break,
+                            }
+                        }
+                    }));
+                }
+                for worker in workers {
+                    let _ = worker.join();
+                }
+            }));
+        }
+
+        let orbit = Orbit {
+            controllers: Some(super::super::agent::tests::record(&controller_key)),
+            node: nodes.clone(),
+            cluster: BTreeMap::new(),
+            group: Vec::new(),
+        };
+        let controller = Controller::new(controller_key, orbit, temp.path().join("orbit.toml"));
+        let primary = temp.path().join("model.safetensors");
+        fs::write(&primary, b"core-bytes").unwrap();
+        let rank_files = vec![RankFile {
+            name: "model.safetensors".into(),
+            size: 10,
+            ranges: vec![(0, 10)],
+        }];
+        let core = ResolvedCore {
+            export: "export".into(),
+            envelope_digest: [0u8; 32],
+            tensor_parallel: None,
+            deployment_id: None,
+            files: vec![CoreEntry {
+                name: "model.safetensors".into(),
+                size: 10,
+            }],
+            ranks: vec![rank_files.clone(), rank_files],
+            publisher: Publisher {
+                name: "Test".into(),
+                namespace: "test-publisher".into(),
+                public_key: [1; 32],
+                development: false,
+            },
+            holder: Holder::Controller { primary },
+            needs: CoreNeeds {
+                revision: "gb10".into(),
+                multi_host: true,
+                rank_bytes: vec![1 << 20, 1 << 20],
+                reserve_bytes: 0,
+                requires_closed_ring_proxy: false,
+            },
+            capabilities: None,
+        };
+
+        for (roce_ring, roce_chain, roce_proxy) in [
+            (true, false, false),
+            (true, false, true),
+            (false, true, false),
+            (false, true, true),
+        ] {
+            let launch = controller
+                .launch(
+                    "push",
+                    &nodes,
+                    &core,
+                    None,
+                    &LaunchOptions {
+                        name: "push-ring".into(),
+                        placements: vec![vec![], vec![]],
+                        stage_only: true,
+                        roce_ring,
+                        roce_chain,
+                        roce_proxy,
+                        ..Default::default()
+                    },
+                )
+                .unwrap_or_else(|e| {
+                    panic!(
+                        "ring/chain push must succeed on legacy v7 agent (ring={roce_ring} chain={roce_chain} proxy={roce_proxy}): {e}"
+                    )
+                });
+            assert!(launch.ranks.is_empty());
+        }
+
+        stop.store(true, Ordering::Release);
+        for node in &nodes {
+            let _ = std::net::TcpStream::connect(&node.address);
+        }
+        for handle in threads {
+            let _ = handle.join();
+        }
+    }
+
+    #[test]
+    fn six_rank_hairpin_is_rejected_before_staging_while_proxy_and_push_are_allowed() {
+        // Shared serving rank-count validation rejects 6-rank hairpin before transfer/persistence,
+        // while retaining 6-rank CPU relay and 6-rank TCP-only staging.
+        for (ring, chain) in [(true, false), (false, true)] {
+            let err = validate_roce_group(true, 6, ring, chain, false, false, false)
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("at most 4 ranks"), "{err}");
+            assert!(validate_roce_group(true, 4, ring, chain, false, false, false).is_ok());
+            assert!(validate_roce_group(true, 6, ring, chain, true, false, false).is_ok());
+            assert!(validate_roce_group(true, 6, ring, chain, false, true, false).is_ok());
+        }
+        // Closed-ring 1-hop collective cores require `--roce-ring --roce-proxy` for serving,
+        // while still allowing TCP-only staging.
+        let closed_ring_err = validate_roce_group(true, 4, true, false, false, false, true)
+            .unwrap_err()
+            .to_string();
+        assert!(closed_ring_err.contains("--roce-ring --roce-proxy"), "{closed_ring_err}");
+        assert!(validate_roce_group(true, 4, true, false, true, false, true).is_ok());
+        assert!(validate_roce_group(true, 4, true, false, false, true, true).is_ok());
+
+        // Controller::launch must reject a 6-rank hairpin serving launch before connecting to any
+        // node or uploading core files.
+        let temp = tempfile::tempdir().unwrap();
+        let controller_key = Key::from_seed(&[97; 32]).unwrap();
+        let nodes: Vec<Node> = (0..6u8)
+            .map(|rank| {
+                let key = Key::from_seed(&[100 + rank; 32]).unwrap();
+                Node {
+                    name: format!("n{rank}"),
+                    fingerprint: key.public().fingerprint(),
+                    public_key: key.public().to_hex(),
+                    address: "127.0.0.1:1".into(),
+                }
+            })
+            .collect();
+        let orbit_path = temp.path().join("orbit.toml");
+        let orbit = Orbit {
+            controllers: Some(super::super::agent::tests::record(&controller_key)),
+            node: nodes.clone(),
+            cluster: BTreeMap::new(),
+            group: Vec::new(),
+        };
+        orbit.save(&orbit_path).unwrap();
+        let controller = Controller::new(controller_key, orbit, orbit_path.clone());
+        let primary = temp.path().join("model.safetensors");
+        fs::write(&primary, b"core-bytes").unwrap();
+        let rank_files = vec![RankFile {
+            name: "model.safetensors".into(),
+            size: 10,
+            ranges: vec![(0, 10)],
+        }];
+        let core = ResolvedCore {
+            export: "export".into(),
+            envelope_digest: [0u8; 32],
+            tensor_parallel: None,
+            deployment_id: None,
+            files: vec![CoreEntry {
+                name: "model.safetensors".into(),
+                size: 10,
+            }],
+            ranks: vec![rank_files; 6],
+            publisher: Publisher {
+                name: "Test".into(),
+                namespace: "test-publisher".into(),
+                public_key: [1; 32],
+                development: false,
+            },
+            holder: Holder::Controller { primary },
+            needs: CoreNeeds {
+                revision: "gb10".into(),
+                multi_host: true,
+                rank_bytes: vec![1 << 20; 6],
+                reserve_bytes: 0,
+                requires_closed_ring_proxy: false,
+            },
+            capabilities: None,
+        };
+        for (roce_ring, roce_chain) in [(true, false), (false, true)] {
+            let err = controller
+                .launch(
+                    "six",
+                    &nodes,
+                    &core,
+                    None,
+                    &LaunchOptions {
+                        name: "six".into(),
+                        placements: vec![vec![]; 6],
+                        stage_only: false,
+                        roce_ring,
+                        roce_chain,
+                        roce_proxy: false,
+                        ..Default::default()
+                    },
+                )
+                .err()
+                .expect("6-rank hairpin serving launch must fail before connecting")
+                .to_string();
+            assert!(err.contains("at most 4 ranks"), "{err}");
+        }
+        // Confirm orbit.toml still has no saved groups.
+        assert!(Orbit::load(&orbit_path).unwrap().group.is_empty());
     }
 }

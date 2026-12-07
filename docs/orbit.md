@@ -436,9 +436,11 @@ nodes = ["maxwell", "hertz"]
 when the command names none, puts the group's `serving` words before the
 command line's serving options so the command line overrides them, and puts the
 group's `rank_zero` words before explicit command-line HTTP options. It takes
-`nodes`, `gpus`, `roce_ring`, `roce_chain`, `transfer_streams`, `executable`,
-`publisher_keys`, and `trust_store`
-as constraints when the command line gives none. `nodes` lists candidate
+`nodes`, `gpus`, `roce_ring`, `roce_chain`, `roce_hairpin`, `transfer_streams`,
+`executable`, `publisher_keys`, and `trust_store`
+as constraints when the command line gives none (`roce_hairpin` defaults to
+`false` when absent in pre-existing records so saved ring/chain groups keep
+host CPU proxy relaying unless updated). `nodes` lists candidate
 nodes in rank order; `gpus` lists the NVML indices every member uses on its
 node. A group without them is placed from the whole orbit.
 
@@ -675,7 +677,7 @@ with a message; an ERROR closes the session.
 
 | Frame | Direction | Body | Effect |
 | --- | --- | --- | --- |
-| HELLO | Both, first frame | Protocol version, public key, controller-set revision, node facts, installed executable path, optional `download_progress` | Must name the key that authenticated the session; agrees on the version; a newer controller-set record follows when the sender has one; `download_progress` enables live DOWNLOAD progress |
+| HELLO | Both, first frame | Protocol version, public key, controller-set revision, node facts, installed executable path, optional `download_progress`, optional `roce_hairpin` | Must name the key that authenticated the session; agrees on the version; a newer controller-set record follows when the sender has one; `download_progress` enables live DOWNLOAD progress; `roce_hairpin` advertises `Grant.roce_hairpin` handling |
 | PAIR | Controller to node | Code proof | Authorizes the controller as described above |
 | HAVE | Controller or node to node | Kind, name, size | Whether the cache holds the entry at that size |
 | PUT | Controller to node | Kind, name, size, optional ranges, then bytes | Stores an executable or core bytes at their offsets in a sparse file of the core's length |
@@ -736,6 +738,7 @@ serving bytes to another node.
   },
   "single_host": false,
   "roce_chain": false,
+  "roce_hairpin": false,
   "issued": 1792420200,
   "expires": 1792420800
 }
@@ -833,6 +836,17 @@ within one protocol version. A controller sets it only when it can consume progr
 frames; an agent sends DOWNLOAD_PROGRESS only to a controller that set it.
 A peer that omits the field exchanges DOWNLOAD as one request and one reply,
 with no progress frames.
+
+HELLO's optional `roce_hairpin` flag advertises that an agent reads
+`Grant.roce_hairpin`, passes `--roce-hairpin` when launching a hardware-hairpin
+ring or chain grant, and passes `--roce-proxy` when launching a ring or chain
+grant with `roce_hairpin == false`. Both `flare orbit run` and
+`flare run --hosts` reject `--roce-ring` and `--roce-chain` rank launches
+against protocol-7 agents that omit `roce_hairpin`, and the explicit
+`--roce-hairpin` argument causes pre-hairpin executables supplied via
+`--executable` to reject hardware-hairpin grants rather than silently running
+CPU relay. TCP-only `flare orbit push` does not launch ranks and does not
+require `Hello.roce_hairpin`.
 
 ## Limitations
 

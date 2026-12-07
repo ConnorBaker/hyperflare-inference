@@ -245,8 +245,19 @@ fn run() -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
             .map_err(|error| error.to_string())?;
         configure_core_devices(&mut args, &authorized, &mut progress)?;
         _lease = lease;
-        if flare_helios::runtime_core::core_cluster(&authorized).is_some() && !args.stage_only {
+        if let Some((world, _)) = flare_helios::runtime_core::core_cluster(&authorized)
+            && !args.stage_only
+        {
             cluster::require_transport()?;
+            let shape = cluster::Shape::from_flags(args.roce_ring, args.roce_chain, args.roce_proxy);
+            shape
+                .validate_serving_world(world)
+                .map_err(|e| e.to_string())?;
+            shape
+                .validate_serving_collectives(
+                    flare_helios::runtime_core::core_requires_closed_ring_proxy(&authorized),
+                )
+                .map_err(|e| e.to_string())?;
         }
         if !args.hosts.is_empty() {
             launched = Some(
@@ -279,7 +290,9 @@ fn run() -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
             }
             (None, None) => {
                 if args.roce_ring || args.roce_chain {
-                    return Err("--roce-ring and --roce-chain require a multi-host core".into());
+                    return Err(
+                        "--roce-ring and --roce-chain require a multi-host core".into(),
+                    );
                 }
                 (authorized, None)
             }
@@ -315,7 +328,7 @@ fn run() -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
     let local_devices: Vec<i32> = (0..args.gpus.len() as i32).collect();
     let bypass_performance_check = args.bypass_performance_check;
     let routing = cluster::Routing {
-        shape: cluster::Shape::from_flags(args.roce_ring, args.roce_chain),
+        shape: cluster::Shape::from_flags(args.roce_ring, args.roce_chain, args.roce_proxy),
         links: cluster::Links::from_switch_only(args.serving.roce_switch_only),
     };
     let rendezvous = args.rendezvous;
@@ -616,6 +629,7 @@ fn orbit_command(args: cli::OrbitArgs, matches: &clap::ArgMatches) -> Result<(),
                     roce_ring: run.roce_ring,
                     transfer_streams: run.transfer_streams,
                     roce_chain: run.roce_chain,
+                    roce_proxy: run.roce_proxy,
                     executable: run.executable.clone(),
                     detach: run.detach,
                     verify_weights: run.serving.verify_weights,
