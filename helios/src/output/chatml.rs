@@ -8,7 +8,7 @@
 
 pub use crate::output::tagged::OutputConfig;
 use crate::{
-    Result,
+    FrontendError, Result,
     output::tagged::{Candidate, RawArguments, TaggedOutput, ToolDialect, strict_nonstring_raw},
 };
 use serde_json::Value;
@@ -48,35 +48,33 @@ impl<const WRAPPING_NEWLINES: bool> ToolDialect for FunctionTags<WRAPPING_NEWLIN
     fn parse_eos(body: &str, tools: &[Value]) -> Result<Vec<(String, String)>> {
         parse_tool(body, tools, WRAPPING_NEWLINES, true)
     }
-    fn starts_call(text: &str) -> Option<bool> {
-        // Calls continue with `<function=NAME>` and a parameter or closing tag; quoted
-        // or inline tags followed by prose remain text.
-        let text = text.strip_prefix(Self::OPEN).map_or(text, str::trim_start);
+    fn starts_call(text: &str, tools: &[Value]) -> Result<Option<bool>> {
+        let wrapped = text.strip_prefix(Self::OPEN);
+        let text = wrapped.map_or(text, str::trim_start);
         let Some(header) = text.strip_prefix("<function=") else {
-            return if "<function=".starts_with(text) {
-                None
-            } else {
-                Some(false)
-            };
+            return Ok((!"<function=".starts_with(text)).then_some(false));
         };
-        let end = header.find(|c: char| c == '>' || c == '<' || c.is_whitespace())?;
-        if end == 0 {
-            return Some(false);
-        }
-        let Some(body) = header[end..].strip_prefix('>') else {
-            return Some(false);
+        let Some(end) = header.find(|c: char| c == '>' || c == '<' || c.is_whitespace()) else {
+            return Ok(None);
+        };
+        let Some(body) = header[end..].strip_prefix('>').filter(|_| end > 0) else {
+            return Ok(Some(false));
         };
         let body = body.trim_start();
-        if body.is_empty() {
-            return None;
-        }
         if parameter_start(body).is_some() || body.starts_with("</function>") {
-            Some(true)
-        } else if possible_parameter_start(body) || "</function>".starts_with(body) {
-            None
-        } else {
-            Some(false)
+            return Ok(Some(true));
         }
+        const DUPLICATED_OPENER: &str = "<parameter<parameter=";
+        if wrapped.is_some()
+            && (DUPLICATED_OPENER.starts_with(body) || body.starts_with(DUPLICATED_OPENER))
+            && tools.iter().any(|tool| tool["function"]["name"].as_str() == Some(&header[..end]))
+        {
+            if body.starts_with(DUPLICATED_OPENER) {
+                return Err(FrontendError::MalformedToolCall.into());
+            }
+            return Ok(None);
+        }
+        Ok((!possible_parameter_start(body) && !"</function>".starts_with(body)).then_some(false))
     }
 }
 
@@ -794,6 +792,44 @@ mod tests {
         assert_eq!(arguments, json!({"city":"Paris"}));
     }
     #[test]
+    fn duplicated_parameter_opener_fails_at_every_split_for_a_wrapped_known_tool() {
+        use crate::output::tagged::OutputStart;
+
+        let malformed = "<tool_call>\n<function=lookup>\n<parameter<parameter=city>";
+        for start in [OutputStart::Content, OutputStart::Reasoning] {
+            for split in 0..=malformed.len() {
+                let mut parser = Harness::new(OutputConfig { start, ..config() }, "call".into());
+                let result = parser
+                    .push(&malformed[..split])
+                    .and_then(|_| parser.push(&malformed[split..]));
+                assert!(
+                    matches!(result, Err(crate::Error::Frontend(FrontendError::MalformedToolCall))),
+                    "{split}: {result:?}"
+                );
+                assert!(!parser.has_tools());
+                assert!(!parser.message()["content"].as_str().is_some_and(|text| text.contains(malformed)));
+            }
+        }
+
+        for prose in [
+            "<tool_call>\n<function=unknown>\n<parameter<parameter=city>",
+            "<function=lookup>\n<parameter<parameter=city>",
+            "<tool_call>\n<function=lookup>\n<parameter<parameterization",
+        ] {
+            let mut parser = Harness::new(
+                OutputConfig { start: OutputStart::Content, ..config() },
+                "prose".into(),
+            );
+            for chunk in prose.as_bytes().chunks(1) {
+                parser.push(std::str::from_utf8(chunk).unwrap()).unwrap();
+            }
+            parser.finish().unwrap();
+            assert_eq!(parser.message()["content"], prose);
+            assert!(!parser.has_tools());
+        }
+    }
+
+    #[test]
     fn qwen_call_detection_keeps_unknown_prefixes_distinct_from_prose() {
         type Dialect = FunctionTags<true>;
         for (text, expected) in [
@@ -811,7 +847,7 @@ mod tests {
             ("<function=weather> </function>", Some(true)),
         ] {
             assert_eq!(
-                <Dialect as ToolDialect>::starts_call(text),
+                <Dialect as ToolDialect>::starts_call(text, &[]).unwrap(),
                 expected,
                 "{text}"
             );
@@ -1287,7 +1323,7 @@ mod tests {
                                 continue;
                             }
                             let prefix = &full[..at];
-                            let decision = FunctionTags::<true>::starts_call(prefix);
+                            let decision = FunctionTags::<true>::starts_call(prefix, &[]).unwrap();
                             match decision {
                                 Some(true) => saw_true = true,
                                 Some(false) => saw_false = true,

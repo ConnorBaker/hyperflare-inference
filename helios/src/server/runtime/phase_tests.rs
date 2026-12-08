@@ -44,7 +44,7 @@ impl Fixture {
                 "<parameter=n>",
                 "</parameter>",
             ],
-            &["<function=lookup>"],
+            &["<function=lookup>", "<parameter<parameter=n>"],
         );
         fixture.config.contract.frontend.assistant_marker = "assistant".into();
         fixture.config.contract.frontend.reasoning =
@@ -11338,6 +11338,35 @@ async fn output_stream_tool_call_parse_failure_counts_as_failed_not_cancelled() 
         assert_eq!(state.model.metrics().cancelled.load(Ordering::Relaxed), 0, "{path}");
         assert_eq!(state.model.metrics().completed.load(Ordering::Relaxed), 0, "{path}");
     }
+}
+
+#[tokio::test]
+async fn duplicated_chatml_parameter_opener_returns_a_typed_stream_error() {
+    let (sender, receiver) = mpsc::sync_channel(4);
+    let state = http_state_for(chatml_tool_fixture(), sender, None, &[]);
+    let stop = AtomicBool::new(false);
+    let tok = |text: &str| state.frontend.tokenizer().token_to_id(text).unwrap();
+    let path = "/v1/chat/completions";
+    let response_task = send_http_generate(&state, path, tool_request_body(path, true, 20)).await;
+    let mut worker = worker_for_http_state(&state, &stop, receiver);
+    wait_for_admitted(&mut worker, 1).await;
+    let mut seq = 1;
+    emit_worker_tokens(
+        &mut worker,
+        &mut seq,
+        &[
+            tok("</think>"),
+            tok("<tool_call>"),
+            tok("<function=lookup>"),
+            tok("<parameter<parameter=n>"),
+        ],
+    );
+    let response = response_task.await.unwrap();
+    assert_eq!(response.status(), axum::http::StatusCode::OK);
+    let bytes = axum::body::to_bytes(response.into_body(), 16384).await.unwrap();
+    let payload = std::str::from_utf8(&bytes).unwrap();
+    assert!(payload.contains("\"code\":\"malformed_tool_call\""), "{payload}");
+    assert!(!payload.contains("\"tool_calls\"") && !payload.contains("[DONE]"), "{payload}");
 }
 
 #[tokio::test]

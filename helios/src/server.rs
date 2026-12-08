@@ -758,6 +758,7 @@ fn error_code(failure: &Error) -> &'static str {
         Error::Admission(AdmissionError::Image(_)) => "invalid_image",
         Error::Admission(AdmissionError::Invalid(_)) => "invalid_request",
         Error::Execution(ExecutionError::Capacity(_)) => "execution_capacity_exceeded",
+        Error::Frontend(crate::FrontendError::MalformedToolCall) => "malformed_tool_call",
         _ => "server_error",
     }
 }

@@ -129,19 +129,21 @@ impl ToolDialect for ArgumentTags {
             }
         }
     }
-    fn starts_call(text: &str) -> Option<bool> {
+    fn starts_call(text: &str, _tools: &[Value]) -> Result<Option<bool>> {
         // Calls continue with the function name and an argument key or closing tag;
         // quoted tags followed by prose remain text.
         let text = text.strip_prefix(Self::OPEN).unwrap_or(text).trim_start();
         if text.is_empty() {
-            return None;
+            return Ok(None);
         }
-        let end = text.find(|c: char| c == '<' || c == '>' || c.is_whitespace())?;
+        let Some(end) = text.find(|c: char| c == '<' || c == '>' || c.is_whitespace()) else {
+            return Ok(None);
+        };
         if end == 0 {
-            return Some(false);
+            return Ok(Some(false));
         }
         let next = text[end..].trim_start();
-        if ["<arg_key>", "</tool_call>"]
+        Ok(if ["<arg_key>", "</tool_call>"]
             .iter()
             .any(|tag| next.starts_with(tag))
         {
@@ -153,7 +155,7 @@ impl ToolDialect for ArgumentTags {
             None
         } else {
             Some(false)
-        }
+        })
     }
 }
 
@@ -670,7 +672,7 @@ mod tests {
                     continue;
                 }
                 let prefix = &full[..at];
-                let decision = ArgumentTags::starts_call(prefix);
+                let decision = ArgumentTags::starts_call(prefix, &[]).unwrap();
                 match decision {
                     Some(true) => saw_true = true,
                     Some(false) => saw_false = true,

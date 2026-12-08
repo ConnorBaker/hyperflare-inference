@@ -66,8 +66,8 @@ pub trait ToolDialect {
     fn parse_eos(body: &str, tools: &[Value]) -> Result<Vec<(String, String)>>;
     /// Whether text beginning with `OPEN` or the function opener starts a call
     /// rather than mentioning the tag in prose; `None` until more text decides.
-    fn starts_call(_text: &str) -> Option<bool> {
-        Some(true)
+    fn starts_call(_text: &str, _tools: &[Value]) -> Result<Option<bool>> {
+        Ok(Some(true))
     }
 }
 
@@ -78,7 +78,7 @@ pub struct ThinkReasoning<D: ToolDialect> {
     close: String,
     tool_open: String,
     trim_newlines: usize,
-    tools: bool,
+    tools: Arc<[Value]>,
     trim_wrap: bool,
     tool_ends_reasoning: bool,
     tool_undecided: bool,
@@ -160,12 +160,12 @@ impl<D: ToolDialect> ReasoningParser for ThinkReasoning<D> {
             .find_delimiter(&self.buffer, start, true)
             .map(|at| (at, self.close.len()));
         let mut undecided = None;
-        if self.tools && self.tool_ends_reasoning && !self.tool_open.is_empty() {
+        if !self.tools.is_empty() && self.tool_ends_reasoning && !self.tool_open.is_empty() {
             for (at, _) in self.buffer.match_indices(self.tool_open.as_str()) {
                 if boundary.is_some_and(|(end, _)| end < at) {
                     break;
                 }
-                match D::starts_call(&self.buffer[at..]) {
+                match D::starts_call(&self.buffer[at..], &self.tools)? {
                     Some(false) => continue,
                     None if !self.finishing => {
                         undecided = Some(at);
@@ -201,7 +201,7 @@ impl<D: ToolDialect> ReasoningParser for ThinkReasoning<D> {
                 if !self.open_token {
                     hold = hold.max(partial_marker(&self.buffer, &[&self.open]));
                 }
-                if self.tools && !self.tool_open.is_empty() {
+                if !self.tools.is_empty() && !self.tool_open.is_empty() {
                     hold = hold.max(partial_marker(&self.buffer, &[self.tool_open.as_str()]));
                 }
             }
@@ -507,7 +507,6 @@ impl<D: ToolDialect> TaggedOutput<D> {
 impl<D: ToolDialect> ModelOutput for TaggedOutput<D> {
     type Config = OutputConfig;
     fn new(config: OutputConfig) -> Self {
-        let tools = !config.tools.is_empty();
         let definitions: Arc<[Value]> = config.tools.into();
         Self {
             received: 0,
@@ -534,7 +533,7 @@ impl<D: ToolDialect> ModelOutput for TaggedOutput<D> {
                 close: "</think>".into(),
                 tool_open: D::OPEN.to_owned(),
                 trim_newlines: 0,
-                tools,
+                tools: definitions.clone(),
                 trim_wrap: D::TRIM_NEWLINES,
                 tool_ends_reasoning: D::TOOL_ENDS_REASONING,
                 tool_undecided: false,
@@ -806,7 +805,7 @@ impl<D: ToolDialect> TaggedOutput<D> {
                                 .filter(|marker| !marker.is_empty())
                                 .flat_map(|marker| self.buffer[..at].match_indices(marker))
                                 .any(|(open, _)| {
-                                    D::starts_call(&self.buffer[open..]) != Some(false)
+                                    !matches!(D::starts_call(&self.buffer[open..], &self.tools), Ok(Some(false)))
                                 }));
                         if !earlier {
                             let prefix: String = self.buffer.drain(..at).collect();
@@ -841,7 +840,7 @@ impl<D: ToolDialect> TaggedOutput<D> {
                             if marker.is_some_and(|(first, _)| first < at) {
                                 break;
                             }
-                            match D::starts_call(&self.buffer[at..]) {
+                            match D::starts_call(&self.buffer[at..], &self.tools)? {
                                 Some(false) => continue,
                                 None if !self.finishing => undecided = Some(at),
                                 decision => {
@@ -904,7 +903,7 @@ impl<D: ToolDialect> TaggedOutput<D> {
                                 trim_wrap: self.reasoning.trim_wrap,
                                 tool_ends_reasoning: self.reasoning.tool_ends_reasoning,
                                 tool_undecided: false,
-                                tools: !self.tools.is_empty(),
+                                tools: self.tools.clone(),
                                 finishing: self.finishing,
                                 open_token: self.reasoning.open_token,
                                 close_token: self.reasoning.close_token,
@@ -1233,13 +1232,9 @@ mod tests {
         fn parse_eos(body: &str, tools: &[Value]) -> Result<Vec<(String, String)>> {
             Self::parse(body, tools)
         }
-        fn starts_call(text: &str) -> Option<bool> {
+        fn starts_call(text: &str, _tools: &[Value]) -> Result<Option<bool>> {
             let rest = text.strip_prefix(Self::OPEN).unwrap_or(text);
-            if rest.is_empty() || rest == "maybe" {
-                None
-            } else {
-                Some(true)
-            }
+            Ok((!rest.is_empty() && rest != "maybe").then_some(true))
         }
     }
 

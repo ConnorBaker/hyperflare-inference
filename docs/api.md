@@ -663,8 +663,11 @@ A `<tool_call>` or `<function=` tag starts a call only when followed by a
 such as a quoted tag in prose, remain reasoning or answer text. A complete
 call written in prose, inline or on its own lines, still parses as a call and
 ends reasoning. A tag still undecided when generation ends is parsed as an
-incomplete call. GLM's `<tool_call>` likewise starts a call only when followed
-by a function name and an `<arg_key>` or `</tool_call>` tag.
+incomplete call. A wrapped call to an available function with a duplicated
+`<parameter<parameter=` opener fails output processing. Chat Completions and
+Responses report `malformed_tool_call` as the error code. GLM's `<tool_call>`
+likewise starts a call only when followed by a function name and an
+`<arg_key>` or `</tool_call>` tag.
 Gemma 4's `<|tool_call>` opener, MiniMax's namespace-prefixed opener, and
 tagged JSON (`TAGGED_JSON`) contract-defined openers always start a call; they
 do not take part in this check. Tagged JSON expects a JSON object body
