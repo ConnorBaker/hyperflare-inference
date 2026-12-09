@@ -238,13 +238,37 @@ usage). For containers, see [serving container](packaging-and-release.md#serving
 `--kv-cache-limit memory` uses remaining memory for KV; `context` caps useful
 KV history (prompt + generated tokens) at one prepared context; `concurrency`
 caps it at one context per selected active request (concurrency 3 uses three
-contexts even on batch-4 graphs). `--max-concurrency` stays unchanged so short
-requests share the pool in `context` mode. History caps round each context up
+contexts even on batch-4 graphs). Short requests share the pool in `context` mode. History caps round each context up
 to logical pages plus required private draft-page storage using the prepared
 ceiling before fitting physical memory, bounded by available memory and virtual
 extents. Minimum floors: one history page plus draft storage per active request
 in capped modes, and `8,192` tokens/request in `memory` mode; smaller pools
-fail startup. Prefix checkpoints borrow shared KV backing under shared eviction
+fail startup. A positive integer, such as `--kv-cache-limit 262144`, targets
+that many total tokens across the shared physical KV pool, including private
+draft storage. It rounds down to complete logical pages and uses fewer pages
+when memory or a prepared extent limits capacity. A value too small for the
+selected requests and their draft pages fails startup. A numeric limit below the
+prepared prefill chunk size is rejected before GPU allocation.
+
+When sizing device pools automatically, Flare first budgets for 131,072 shared
+KV tokens (128K), up to the selected mode and prepared extent. Mandatory pool
+staging and execution storage take precedence when VRAM is tight. Additional
+VRAM grows the device pools, and any remainder can grow KV up to its limit.
+An explicit token count replaces the 128K preference. With a numeric target,
+an explicit `--pool-vram` remains an upper bound on the device pool. With a
+named KV mode, an explicit `--pool-vram` retains its existing sizing policy.
+When the full expert pool and 128K KV fit together, both retain their
+usual allocation and remaining space can grow KV. For a resident-only
+deployment, automatic concurrency uses the selected KV mode's normal minimum.
+A numeric KV target applies to both resident and pooled deployments.
+With automatic expert pools, Flare keeps the highest request count that
+fits the preferred KV target. If even one request falls short, it uses the
+available cache. CLI and configuration values for `max_concurrency` fix the
+count. With automatic device pools on a single discrete GPU, Flare can estimate
+the starting count from the core's graph records and compiled kernels, then
+verify the fit on the GPU. It reuses resident weights as it adds graph variants.
+A graph set that exceeds the available budget can require a cold retry.
+Prefix checkpoints borrow shared KV backing under shared eviction
 policy in all modes.
 
 `--memory-limit 30g` caps Flare at `30 GiB` per selected GPU (weights, graphs,
@@ -473,7 +497,9 @@ Infeasible plans fail pre-load naming required vs available per-GPU memory
 (weights + graphs + live state + `8,192` tokens/request minimum pages) and
 single-option fixes (lower `[memory] reserve`, lower `--max-concurrency`,
 `--no-mtp`, or more GPUs). Mid-preparation OOMs, invalid GPU counts, and HTTP
-admission rejections use the same contract naming the limit and setting.
+admission rejections use the same contract naming the limit and setting. During
+serving deployment selection, automatic concurrency rejects a deployment for
+insufficient capacity only if a single request also exceeds the budget.
 
 ## 7. Caches and model resolution
 
