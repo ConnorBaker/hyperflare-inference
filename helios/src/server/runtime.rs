@@ -1624,6 +1624,8 @@ struct Worker<'a> {
     preparing_image: Option<RequestHandle>,
     image_preparation_cursor: usize,
     can_toggle_grammar_in_place: bool,
+    store_outbound_in_flight: usize,
+    offload_background_urgent: bool,
 }
 
 fn close_store(store: Option<Box<dyn flare_selene::HostStore>>, shutdown: &mut Shutdown) {
@@ -1684,6 +1686,25 @@ impl<'a> Worker<'a> {
             image_preparation_cursor: 0,
             can_toggle_grammar_in_place: config.speculative_widths.is_empty()
                 || sampling_graphs_bind_grammar_enabled(config),
+            store_outbound_in_flight: 0,
+            offload_background_urgent: false,
+        }
+    }
+
+    fn update_offload_gate_urgency(&mut self, executor: &RankExecutor) {
+        if !executor.has_copy_gate() || self.store.is_none() {
+            return;
+        }
+        let outbound_active = self.store_outbound_in_flight > 0 || !self.exports.is_empty();
+        let urgent = outbound_active
+            && self.scheduler.has_pinned_checkpoints()
+            && (!self.deferred_copyouts.is_empty()
+                || self.scheduler.has_pinned_eviction_pressure()
+                || self.pending.iter().any(|r| r.blocked.is_some())
+                || self.parked.iter().any(|(r, _)| r.blocked.is_some()));
+        if urgent != self.offload_background_urgent {
+            self.offload_background_urgent = urgent;
+            executor.set_offload_background_urgent(urgent);
         }
     }
 
@@ -1703,8 +1724,12 @@ impl<'a> Worker<'a> {
             progress |= self.service_store()?;
             let (step, planned) = self.plan()?;
             progress |= planned;
+            if progress {
+                self.update_offload_gate_urgency(executor);
+            }
             if let Some(step) = step {
-                progress |= self.submit(executor, &step)?;
+                let submitted = self.submit(executor, &step)?;
+                progress |= submitted;
             }
             if progress {
                 self.metrics.scheduler(self.scheduler.stats());
@@ -3830,7 +3855,9 @@ impl<'a> Worker<'a> {
             }
         }
 
-        let current_progress = store.stats().progress;
+        let store_stats = store.stats();
+        let current_progress = store_stats.progress;
+        self.store_outbound_in_flight = store_stats.outbound_in_flight;
         let retry = current_progress != self.store_progress;
         self.store_progress = current_progress;
         let mut pending = Pending::new();
@@ -3950,8 +3977,11 @@ impl<'a> Worker<'a> {
             if let Ok(outcome) = outcome {
                 self.metrics.host_store_outcome(outcome);
                 match outcome {
-                    StoreOutcome::Queued
-                    | StoreOutcome::Present
+                    StoreOutcome::Queued => {
+                        self.store_outbound_in_flight += 1;
+                        progress = true;
+                    }
+                    StoreOutcome::Present
                     | StoreOutcome::Oversize
                     | StoreOutcome::Unprofitable => {
                         progress = true;
