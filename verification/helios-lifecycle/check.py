@@ -33,7 +33,7 @@ CHECKS = [("Lifecycle", TEST, "LIFECYCLE_EDGE ", 18),
           ("CheckpointReservation", "scheduler::checkpoint_lifecycle_tests::",
            "CHECKPOINT_RESERVATION_EDGE ", 16),
           ("AsyncTransfer", "async_transfer::lifecycle_tests::async_transfer_scheduler_matches_lifecycle_model",
-           "ASYNC_TRANSFER_EDGE ", 20),
+           "ASYNC_TRANSFER_EDGE ", 23),
           ("CopyEngineGate", "offload::copy_gate::tests::copy_engine_gate_matches_model",
            "COPY_ENGINE_GATE_EDGE ", 14)]
 MODELS = [check[0] for check in CHECKS] + ["RankDispatch"]
@@ -461,10 +461,16 @@ def main():
                  "BoundedHardwareDepth"),
                 ("AsyncTransfer",
                  "             !.bQDma = 0,\n"
+                 "             !.bgBQDma = 0,\n"
                  "             !.freeBounce = @ + before.bQDma])",
                  "             !.bQDma = 0,\n"
+                 "             !.bgBQDma = 0,\n"
                  "             !.freeBounce = @])",
                  "BounceSlotConservation"),
+                ("AsyncTransfer",
+                 "          /\\ (~isBg \\/ takeBounce = 0 \\/ (before.bgBInIo + before.bgBQDma + before.bgBInDma) < MaxBgBounce)",
+                 "          /\\ TRUE",
+                 "BgBounceBounded"),
                 ("AsyncTransfer",
                  "MarkDmaFaulted(before, after) ==\n"
                  "    /\\ before.phase \\in {RUNNING, DRAINING}\n"
@@ -1018,6 +1024,10 @@ def main():
                  "if prio.is_background() && (dem_active || bg_used >= self.max_bg_dma) {",
                  "if false {",
                  "background DMA depth exceeded cap"),
+                ("ignored queued background bounce residency",
+                 "let bg_bounce_used = self.bg_bounce_held();",
+                 "let bg_bounce_used = self.bg_bounce_in_io();",
+                 "background bounce residency exceeded cap"),
                 ("leaked bounce slot on drain",
                  "if let Some(slot) = op.bounce_slot() {\n                            self.free_bounce_slots.push(slot);\n                        }",
                  "let _ = op.bounce_slot();",
@@ -1055,6 +1065,57 @@ def main():
                  "        let op = self.inflight_d2h.iter_mut().find(|op| op.op_id == op_id)?;\n        if op.faulted {\n            return None;\n        }\n        op.faulted = true;\n        op.hardware_signaled = hardware_signaled;\n        let completion_slot = op.completion_slot;",
                  "hardware-signaled faulted D2H must not overwrite live/reused completion slot"),
             ])
+            check_mutations(
+                cargo,
+                ROOT / "helios/src/server/runtime.rs",
+                "server::runtime::phase_tests::worker_complete_and_health_fail_active_request_on_faulted_async_transfer",
+                [
+                    ("worker complete skipped async transfer health check",
+                     "        // Reject completions if an async weight-transfer channel faulted during or before replay\n"
+                     "        // so outputs computed over stale or invalidated VRAM weights are never published.\n"
+                     "        self.check_async_transfers()?;",
+                     "        let _ = &self.metrics;",
+                     "Worker::complete must fail when an async transfer channel faulted"),
+                ],
+            )
+            check_mutations(
+                cargo,
+                ROOT / "helios/src/execution/manifest.rs",
+                "execution::parallel::socket_tests::peer_rank_async_transfer_fault_aborts_before_sending_complete",
+                [
+                    ("manifest skipped per-rank async transfer health check",
+                     "    pub fn check_async_transfers(&self) -> Result<()> {\n"
+                     "        if let Some(health) = &self.async_transfers {\n"
+                     "            (health.0)()?;\n"
+                     "        }\n"
+                     "        Ok(())\n"
+                     "    }",
+                     "    pub fn check_async_transfers(&self) -> Result<()> {\n"
+                     "        let _ = &self.async_transfers;\n"
+                     "        Ok(())\n"
+                     "    }",
+                     "expected coordinator error, got completion"),
+                ],
+            )
+            cargo_rc = ["cargo", "test", "--locked", "--manifest-path", "helios/Cargo.toml", "--lib",
+                        "--features", "runtime-core,server"]
+            if args.target_dir:
+                cargo_rc.extend(["--target-dir", str(args.target_dir.resolve())])
+            check_mutations(
+                cargo_rc,
+                ROOT / "helios/src/async_transfer/worker.rs",
+                "async_transfer::worker::unit_tests::worker_main_cpu_tests::worker_main_fail_stop_drain_broadcasts_sentinels_for_queued_inflight_and_dma_ops",
+                [
+                    ("fail-stop drain skipped fatal sentinel broadcast",
+                     "    if let Some(code) = latched_fatal_error() {\n"
+                     "        let _ = broadcast_fatal_sentinel(code, &pending_d2h_events, &mut fatal_sentinel_broadcast);\n"
+                     "    }",
+                     "    if let Some(_code) = latched_fatal_error() {\n"
+                     "        fatal_sentinel_broadcast = true;\n"
+                     "    }",
+                     "device completion slot"),
+                ],
+            )
             check_mutations(
                 cargo,
                 ROOT / "helios/src/model/packing.rs",

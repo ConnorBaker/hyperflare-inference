@@ -985,6 +985,42 @@ fn collect_engram_stats(
     stats
 }
 
+fn collect_async_transfer_health(
+    manifest: &ExecutionManifest,
+    peers: Option<&crate::execution::RankPeers>,
+) -> Vec<crate::execution::AsyncTransferHealth> {
+    let mut checks = Vec::new();
+    if let Some(health) = &manifest.async_transfers {
+        checks.push(health.clone());
+    }
+    if let Some(crate::execution::RankPeers::Threads(peer_manifests)) = peers {
+        for peer in peer_manifests {
+            if let Some(health) = &peer.async_transfers {
+                checks.push(health.clone());
+            }
+        }
+    }
+    checks
+}
+
+fn check_async_transfers_health(metrics: &super::metrics::Metrics) -> Result<()> {
+    for health in &metrics.async_transfer_health {
+        (health.0)()?;
+    }
+    #[cfg(feature = "runtime-core")]
+    if let Some(channels) = metrics.async_transfers.get() {
+        for channel in channels {
+            crate::async_transfer::validate_channel_health(
+                channel.name(),
+                channel.rank(),
+                channel.state(),
+                channel.fatal_error(),
+            )?;
+        }
+    }
+    Ok(())
+}
+
 fn validate_rank_process_offload(
     peers: Option<&crate::execution::RankPeers>,
     offload: Option<&crate::offload::Binding>,
@@ -1063,6 +1099,7 @@ impl ModelRuntime {
                 config.completion_token_capacity,
             );
         metrics.engram = collect_engram_stats(&manifest, peers.as_ref());
+        metrics.async_transfer_health = collect_async_transfer_health(&manifest, peers.as_ref());
         metrics.persistent_worker = manifest
             .persistent_workers
             .first()
@@ -1311,7 +1348,9 @@ impl ModelRuntime {
     }
 
     pub fn healthy(&self) -> bool {
-        self.healthy.load(Ordering::Acquire) && !self.stop.load(Ordering::Acquire)
+        self.healthy.load(Ordering::Acquire)
+            && !self.stop.load(Ordering::Acquire)
+            && check_async_transfers_health(&self.metrics).is_ok()
     }
     pub(super) fn request_stop(&self) {
         self.stop.store(true, Ordering::Release);
@@ -1708,10 +1747,15 @@ impl<'a> Worker<'a> {
         }
     }
 
+    fn check_async_transfers(&self) -> Result<()> {
+        check_async_transfers_health(self.metrics)
+    }
+
     fn run(&mut self, executor: &mut RankExecutor) -> Result<()> {
         // Input construction stays inside the worker's unwind and drain boundary.
         self.inputs = Some(crate::model::Inputs::new(self.config, executor.manifest())?);
         while !self.stop.load(Ordering::Acquire) {
+            self.check_async_transfers()?;
             let std::ops::ControlFlow::Continue(mut progress) = self.admit()? else {
                 return Ok(());
             };
@@ -2292,6 +2336,9 @@ impl<'a> Worker<'a> {
         kind: GraphKind,
         mut completion: crate::execution::FrameCompletion,
     ) -> Result<()> {
+        // Reject completions if an async weight-transfer channel faulted during or before replay
+        // so outputs computed over stale or invalidated VRAM weights are never published.
+        self.check_async_transfers()?;
         let completed_at_ns = super::observation::monotonic_ns();
         self.scheduler.advance_to(completed_at_ns)?;
         let measured_step = self.scheduler.submitted_step(completion.fence)?.clone();
@@ -3615,6 +3662,7 @@ impl<'a> Worker<'a> {
     }
 
     fn submit(&mut self, executor: &mut RankExecutor, step: &ScheduledPlan) -> Result<bool> {
+        self.check_async_transfers()?;
         self.scheduler
             .advance_to(super::observation::monotonic_ns())?;
         let graph = crate::model::catalog::select_shape_with_drafts(
@@ -6090,6 +6138,7 @@ mod tests {
         let empty_manifest = |device: i32, engram: Option<Binding>| ExecutionManifest {
             engram,
             collectives: None,
+            async_transfers: None,
             cache: None,
             offload: None,
             abi_version: 1,
@@ -6268,6 +6317,36 @@ mod tests {
         let proc_stats = collect_engram_stats(&part_manifests[0], Some(&peers_proc));
         assert_eq!(proc_stats.len(), 1);
         assert!(Arc::ptr_eq(&proc_stats[0], &partitioned[0].stats()));
+    }
+
+    #[test]
+    fn async_transfer_health_rejects_fatal_fault_or_non_running_channel() {
+        use crate::async_transfer::{ChannelState, ErrorCode, validate_channel_health};
+
+        assert!(validate_channel_health("experts", 0, ChannelState::Running, None).is_ok());
+
+        let io_err = validate_channel_health(
+            "experts",
+            1,
+            ChannelState::Running,
+            Some(ErrorCode::IoFailure),
+        )
+        .expect_err("fatal IoFailure must fail step health check");
+        assert!(io_err.to_string().contains("IoFailure"));
+
+        let cuda_err = validate_channel_health(
+            "experts",
+            0,
+            ChannelState::Draining,
+            Some(ErrorCode::CudaFailure),
+        )
+        .expect_err("fatal CudaFailure must fail step health check");
+        assert!(cuda_err.to_string().contains("CudaFailure"));
+
+        let stopped_err =
+            validate_channel_health("experts", 2, ChannelState::Stopped, None)
+                .expect_err("unexpectedly stopped channel must fail step health check");
+        assert!(stopped_err.to_string().contains("Stopped"));
     }
 }
 
