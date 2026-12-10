@@ -353,20 +353,17 @@ pub(super) async fn start_generation(
                     .thinking_token_budget
                     .map(|tokens| super::inference::ThinkingBudget::Required(u64::from(tokens))));
         }
-        let tool_grammars = decoded
-            .request
-            .tools
-            .iter()
-            .filter_map(|tool| {
-                tool.grammar.as_ref().map(|grammar| {
-                    prepare_state
-                        .grammar
-                        .compile_text(&grammar.syntax, &grammar.source)
-                        .map(|compiled| (tool.native_name(), compiled))
-                        .map_err(preparation_error)
-                })
-            })
-            .collect::<std::result::Result<std::collections::HashMap<_, _>, _>>()?;
+        // A declared custom-tool grammar is an admission-time validity check;
+        // completed input is delivered as generated and the declaring client
+        // owns input validation.
+        for tool in decoded.request.tools.iter() {
+            if let Some(grammar) = tool.grammar.as_ref() {
+                prepare_state
+                    .grammar
+                    .compile_text(&grammar.syntax, &grammar.source)
+                    .map_err(preparation_error)?;
+            }
+        }
         let size = decoded
             .request
             .generation_count()
@@ -429,7 +426,6 @@ pub(super) async fn start_generation(
             decoded,
             prepared,
             extra,
-            tool_grammars,
             strict_validators,
             canonical_conversation,
             capture_prefix,
@@ -440,7 +436,6 @@ pub(super) async fn start_generation(
         decoded,
         mut prepared,
         extra,
-        tool_grammars,
         strict_validators,
         mut canonical_conversation,
         capture_state,
@@ -595,7 +590,6 @@ pub(super) async fn start_generation(
             echo_chars,
         );
     }
-    encoder.set_tool_grammars(tool_grammars);
     encoder.set_strict_validators(strict_validators);
     encoder.set_continuous_usage(continuous_usage);
     let streaming = decoded.stream;
