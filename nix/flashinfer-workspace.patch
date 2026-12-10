@@ -1,0 +1,72 @@
+--- a/flashinfer/experimental/b12x/gemm/blockscaled/_preparation.py
++++ b/flashinfer/experimental/b12x/gemm/blockscaled/_preparation.py
+@@ -192,6 +192,7 @@
+                         config.split_k,
+                         config.mma_warps or 8,
+                         config.tile_n or 16,
++                        use_dsmem=False,
+                     ),
+                     **activation_program,
+                 }
+@@ -205,7 +206,8 @@
+                         query.in_features,
+                         config.tile_m,
+                         query.recipe,
+-                    )
++                    ),
++                    **activation_program,
+                 }
+             bn, bk, slices = effective_a16_config(query, config)
+             gemm = _module__lib_dense_gemm_compile._get_compiled_dense_gemm(
+@@ -844,36 +846,11 @@
+             ),
+         )
+
+-    def _uses_mxfp8_dsmem(config, ordinal):
+-        if (
+-            config.mode != "a16"
+-            or config.a16_backend != "tc_gemv"
+-            or query.recipe == "nvfp4"
+-            or config.split_k <= 1
+-        ):
+-            return False
+-        from ._mxfp8_tc_gemv import _mxfp8_tc_gemv_auto_dsmem
+-
+-        return _mxfp8_tc_gemv_auto_dsmem(
+-            ordinal,
+-            query.out_features,
+-            config.split_k,
+-            config.tile_n or 16,
+-            max_rows=query.num_tokens,
+-            warps=config.mma_warps or 8,
+-            in_features=query.in_features,
+-            padded_k=query.padded_in_features,
+-        )
+-
+     def memory(config, device):
+         from b12x.preparation import current_plan, current_prepared_state
+
+-        uses_dsmem = _uses_mxfp8_dsmem(config, device.ordinal)
+-        needed = (
+-            _activation_bytes(query, config)
+-            if uses_dsmem
+-            else _workspace_bytes(query, config, device.identity)
+-        )
++        # compile_packed selects the non-DSMEM MXFP8 GEMV implementation.
++        needed = _workspace_bytes(query, config, device.identity)
+         scratch = (
+             (
+                 scratch_buffer_spec(
+@@ -886,11 +863,7 @@
+             else ()
+         )
+         persistent = []
+-        owned = (
+-            (needed if query.workspace_form == "owned" else 0)
+-            if uses_dsmem
+-            else _owned_bytes(query, config, device.identity)
+-        )
++        owned = _owned_bytes(query, config, device.identity)
+         if owned:
+             existing = current_prepared_state()
+             resident = 0 if existing is None else min(owned, existing.owned_nbytes)
