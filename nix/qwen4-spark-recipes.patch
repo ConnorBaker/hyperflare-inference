@@ -913,10 +913,10 @@ index 2c22e46..7854465 100644
          return self.run()
 diff --git a/hyperflare_recipes/recipes/qwen38/staged.py b/hyperflare_recipes/recipes/qwen38/staged.py
 new file mode 100644
-index 0000000..76031c7
+index 0000000..35c79a4
 --- /dev/null
 +++ b/hyperflare_recipes/recipes/qwen38/staged.py
-@@ -0,0 +1,1569 @@
+@@ -0,0 +1,1573 @@
 +# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 +# SPDX-FileCopyrightText: Copyright (c) 2026 Flare community contributors
 +# SPDX-License-Identifier: Apache-2.0
@@ -942,6 +942,7 @@ index 0000000..76031c7
 +from .attention import QSAMetadata
 +from .decoder_state import DecoderRuntime
 +from .draft_state import DRAFT_RAW_FIELDS
++from .geometry import QWEN4_35B_GEOMETRY
 +from .ple import PLEMetadata
 +
 +
@@ -2057,6 +2058,9 @@ index 0000000..76031c7
 +def _decoder_can_stage(decoder) -> bool:
 +    return (
 +        getattr(decoder, "_functional_requested", False)
++        # Qwen4 mixes projection implementations across layers. Its staged
++        # cache keys do not distinguish all of those compiled bindings yet.
++        and decoder.geometry != QWEN4_35B_GEOMETRY
 +        and decoder._tiered_moe is None
 +        and not decoder.row_shard_dma
 +        and not decoder.pipelined_prefill
