@@ -18,8 +18,7 @@ from types import CodeType, FunctionType
 
 from ignition.errors import PreparationError
 
-_TORCH_VERSION = "2.14.1+cu132"
-_TRITON_VERSION = "3.8.0"
+_COMPILER_VERSIONS = {"2.14.1+cu132": "3.8.0", "2.15.0": "3.9.0"}
 _LOCK = RLock()
 _APPLIED = False
 _TRITON_APPLIED = False
@@ -78,8 +77,9 @@ def apply_triton() -> None:
             if sys.platform == "win32":
                 return
             raise PreparationError("Ignition runtime patches require the preparation dependencies") from error
-        if installed != _TRITON_VERSION:
-            raise PreparationError(f"Ignition runtime patches require triton=={_TRITON_VERSION}; found {installed}")
+        if installed not in _COMPILER_VERSIONS.values():
+            supported = ", ".join(_COMPILER_VERSIONS.values())
+            raise PreparationError(f"Ignition runtime patches support Triton {supported}; found {installed}")
         from . import triton
 
         for owner, name, replacement in triton.replacements():
@@ -100,9 +100,15 @@ def apply() -> None:
         prior = torch.compiler.config.cache_key_tag
         cache_tag = prior if prior.endswith(tag) else (f"{prior};{tag}" if prior else tag)
         if not _APPLIED:
-            if torch.__version__ != _TORCH_VERSION:
-                raise PreparationError(f"Ignition runtime patches require torch=={_TORCH_VERSION}; "
-                                       f"found {torch.__version__}")
+            expected_triton = _COMPILER_VERSIONS.get(torch.__version__)
+            if expected_triton is None:
+                supported = ", ".join(_COMPILER_VERSIONS)
+                raise PreparationError(f"Ignition runtime patches support PyTorch {supported}; found {torch.__version__}")
+            if sys.platform != "win32" and (installed := version("triton")) != expected_triton:
+                raise PreparationError(
+                    f"Ignition runtime patches require Triton {expected_triton} with PyTorch {torch.__version__}; "
+                    f"found Triton {installed}"
+                )
             from . import dynamo, functionalization, memory_planning, operator_layouts, scheduler, static_triton, workers
 
             replacements = (*dynamo.replacements(), *functionalization.replacements(), *scheduler.replacements(),

@@ -1,0 +1,564 @@
+diff --git a/hyperflare_recipes/components/weights.py b/hyperflare_recipes/components/weights.py
+index 145b475..29c1b89 100644
+--- a/hyperflare_recipes/components/weights.py
++++ b/hyperflare_recipes/components/weights.py
+@@ -663,9 +663,13 @@ class DirectWeightLoader:
+         if prefix in self.quantization:
+             return linear_format(self.quantization, prefix)
+         weight = self._sources[f"{prefix}.weight"]
+-        allowed_plain = (prefix + ".weight", prefix + ".bias", prefix + ".k_scale", prefix + ".v_scale")
++        allowed_suffixes = {prefix + ".weight", prefix + ".bias"}
++        if prefix.endswith(".k_proj"):
++            allowed_suffixes.add(prefix + ".k_scale")
++        elif prefix.endswith(".v_proj"):
++            allowed_suffixes.add(prefix + ".v_scale")
+         if (weight.dtype not in (torch.bfloat16, torch.float32) or weight.ndim != 2
+-                or any(name.startswith(prefix + ".") and name not in allowed_plain
++                or any(name.startswith(prefix + ".") and name not in allowed_suffixes
+                        for name in self._sources)):
+             raise ValueError(f"{prefix}: missing quantized_layers declaration for non-plain weight storage")
+         return str(weight.dtype).removeprefix("torch.")
+diff --git a/hyperflare_recipes/recipes/qwen38/checkpoint.py b/hyperflare_recipes/recipes/qwen38/checkpoint.py
+index b21a929..8569630 100644
+--- a/hyperflare_recipes/recipes/qwen38/checkpoint.py
++++ b/hyperflare_recipes/recipes/qwen38/checkpoint.py
+@@ -24,7 +24,7 @@ from ignition.preparation.checkpoint import (
+ from ignition.preparation.quantization import expert_format, linear_format, quantized_layers
+
+ from . import checkpoint_schema as qwen38
+-from .geometry import QWEN38_GEOMETRY, QwenGeometry, geometry_for_config
++from .geometry import QWEN38_GEOMETRY, QWEN4_35B_GEOMETRY, QwenGeometry, geometry_for_config
+
+
+ def frontend_asset_path(snapshot: Path, name: str) -> Path:
+@@ -264,6 +264,10 @@ def _validate_tensors(
+             for layer in geometry.qsa_layers
+         )
+     )
++    if geometry is QWEN4_35B_GEOMETRY:
++        qsa_kv_scale_pairs += (
++            ("mtp.layers.0.self_attn.k_proj.k_scale", "mtp.layers.0.self_attn.v_proj.v_scale"),
++        )
+     for k_name, v_name in qsa_kv_scale_pairs:
+         has_k, has_v = k_name in unmatched, v_name in unmatched
+         if has_k != has_v:
+diff --git a/hyperflare_recipes/recipes/qwen38/checkpoint_schema.py b/hyperflare_recipes/recipes/qwen38/checkpoint_schema.py
+index c5e77b3..bcf4191 100644
+--- a/hyperflare_recipes/recipes/qwen38/checkpoint_schema.py
++++ b/hyperflare_recipes/recipes/qwen38/checkpoint_schema.py
+@@ -3,6 +3,7 @@
+
+ """Stored tensor contract for the pinned Qwen3.8 Flash Next checkpoint."""
+
++from dataclasses import dataclass
+ import importlib.metadata
+
+ MODEL_ID = "nvidia/Qwen3.8-Flash-Next-FP4-Local"
+@@ -120,6 +121,75 @@ def expected_quantization(geometry: QwenGeometry = QWEN38_GEOMETRY):
+     return entries
+
+
++@dataclass(frozen=True)
++class PLEModeSpec:
++    """Single-source storage and export descriptor for a supported PLE quantization mode."""
++
++    quant_mode: str
++    encoding: str
++    scale_block: int
++    weight_dtype: str
++    scale_plane_dtype: str | None
++    global_scale_tensor: str
++    global_scale_dtypes: str | tuple[str, ...]
++    plane_names: tuple[str, ...]
++
++    def weight_width(self, geometry: QwenGeometry) -> int:
++        return geometry.ple_packed_width if self.quant_mode == "nvfp4_group16" else geometry.ple_embedding_width
++
++    def scale_plane_width(self, geometry: QwenGeometry) -> int | None:
++        return geometry.ple_scale_width if self.scale_plane_dtype is not None else None
++
++    def row_bytes(self, geometry: QwenGeometry) -> int:
++        return self.weight_width(geometry) + (self.scale_plane_width(geometry) or 0)
++
++
++PLE_MODE_SPECS: dict[str, PLEModeSpec] = {
++    "nvfp4_group16": PLEModeSpec(
++        quant_mode="nvfp4_group16",
++        encoding="NVFP4_E4M3_GLOBAL",
++        scale_block=16,
++        weight_dtype="U8",
++        scale_plane_dtype="F8_E4M3",
++        global_scale_tensor="weight_scale_2",
++        global_scale_dtypes="F32",
++        plane_names=("weights", "scales"),
++    ),
++    "fp8_e4m3_per_tensor": PLEModeSpec(
++        quant_mode="fp8_e4m3_per_tensor",
++        encoding="FP8_E4M3_GLOBAL",
++        scale_block=0,
++        weight_dtype="F8_E4M3",
++        scale_plane_dtype=None,
++        global_scale_tensor="weight_scale",
++        global_scale_dtypes=("BF16", "F32"),
++        plane_names=("weights",),
++    ),
++}
++
++
++def ple_mode_spec(quant_mode: str) -> PLEModeSpec:
++    spec = PLE_MODE_SPECS.get(quant_mode)
++    if spec is None:
++        raise ValueError(f"unsupported PLE quant_mode {quant_mode!r}")
++    return spec
++
++
++def ple_quant_mode(quantization=None) -> str:
++    """Resolve the b12x PLE storage mode from checkpoint quantization metadata."""
++    if quantization is None:
++        return "nvfp4_group16"
++    entry = quantization.get(f"{PLE_PREFIX}.ngram_embedding")
++    if entry is None:
++        raise ValueError(f"missing required quantization entry: {PLE_PREFIX}.ngram_embedding")
++    algo = entry.get("quant_algo")
++    if algo == "NVFP4" and entry.get("group_size") == 16 and entry.get("weight_scale_encoding") is None:
++        return "nvfp4_group16"
++    if algo == "FP8" and entry.get("group_size") is None and entry.get("weight_scale_encoding") is None:
++        return "fp8_e4m3_per_tensor"
++    raise ValueError(f"quantized_layers.{PLE_PREFIX}.ngram_embedding: unsupported PLE quantization {entry!r}")
++
++
+ def _linear(prefix, rows, columns, quant=None, *, quantization=None, allow_unquantized=False):
+     if quantization is not None:
+         if prefix in quantization:
+@@ -205,7 +275,14 @@ def _mlp(prefix, geometry: QwenGeometry = QWEN38_GEOMETRY, *, mtp=False, quantiz
+         from ignition.preparation.quantization import expert_format
+
+         fmt, mode = expert_format(quantization, f"{prefix}.experts")
+-        expert_quant = ("CSF_SLAB" if quantization[f"{prefix}.experts"]["weight_scale_encoding"] == "csf" else "CSF") if fmt == "nvfp4_csf" else "MXFP4" if fmt == "mxfp4" else "W4A16_NVFP4" if mode == "a16" else "NVFP4"
++        expert_quant = (
++            ("CSF_SLAB" if quantization[f"{prefix}.experts"]["weight_scale_encoding"] == "csf" else "CSF")
++            if fmt == "nvfp4_csf"
++            else "MXFP8" if fmt == "mxfp8"
++            else "MXFP4" if fmt == "mxfp4"
++            else "W4A16_NVFP4" if mode == "a16"
++            else "NVFP4"
++        )
+     for proj, rows, columns in (
+         ("gate_proj", shared_intermediate, hidden),
+         ("up_proj", shared_intermediate, hidden),
+@@ -265,21 +342,15 @@ def expected_tensors(quantization=None, geometry: QwenGeometry = QWEN38_GEOMETRY
+         yield f"{ple}.{norm}.weight", ple_norm, (residual,)
+     for name, shape in (("layer_multipliers", (3,)), ("ngram_heads_offsets", (16,)), ("ngram_heads_vocab_sizes", (16,))):
+         yield f"{PLE_PREFIX}.{name}", "I64", shape
+-    ple_fp8 = (
+-        quantization is not None
+-        and quantization.get(f"{PLE_PREFIX}.ngram_embedding", {}).get("quant_algo") == "FP8"
+-    )
+-    if ple_fp8:
+-        yield f"{PLE_PREFIX}.ngram_embedding.weight_scale", "BF16", (1,)
+-        for i in range(geometry.ple_table_planes):
+-            prefix = f"{PLE_PREFIX}.ngram_embedding.shard_{i}"
+-            yield f"{prefix}.weight", "F8_E4M3", (geometry.ple_rows_per_plane, geometry.ple_embedding_width)
+-    else:
+-        yield f"{PLE_PREFIX}.ngram_embedding.weight_scale_2", "F32", (1,)
+-        for i in range(geometry.ple_table_planes):
+-            prefix = f"{PLE_PREFIX}.ngram_embedding.shard_{i}"
+-            yield f"{prefix}.weight", "U8", (geometry.ple_rows_per_plane, geometry.ple_packed_width)
+-            yield f"{prefix}.weight_scale", "F8_E4M3", (geometry.ple_rows_per_plane, geometry.ple_scale_width)
++    spec = ple_mode_spec(ple_quant_mode(quantization))
++    yield f"{PLE_PREFIX}.ngram_embedding.{spec.global_scale_tensor}", spec.global_scale_dtypes, (1,)
++    weight_width = spec.weight_width(geometry)
++    scale_width = spec.scale_plane_width(geometry)
++    for i in range(geometry.ple_table_planes):
++        prefix = f"{PLE_PREFIX}.ngram_embedding.shard_{i}"
++        yield f"{prefix}.weight", spec.weight_dtype, (geometry.ple_rows_per_plane, weight_width)
++        if spec.scale_plane_dtype is not None:
++            yield f"{prefix}.weight_scale", spec.scale_plane_dtype, (geometry.ple_rows_per_plane, scale_width)
+
+     allow_bf16 = not geometry.strict_frontend_hashes
+     for i in range(27):
+diff --git a/hyperflare_recipes/recipes/qwen38/geometry.py b/hyperflare_recipes/recipes/qwen38/geometry.py
+index 063e305..fe84c19 100644
+--- a/hyperflare_recipes/recipes/qwen38/geometry.py
++++ b/hyperflare_recipes/recipes/qwen38/geometry.py
+@@ -45,6 +45,7 @@ class QwenGeometry:
+     norm_weight_dtypes: tuple[str, ...] = ("F32",)
+     strict_frontend_hashes: bool = True
+     dflash_capture_mixed_input: bool = False
++    ple_embedding_dtype: str | None = "nvfp4"
+
+     @property
+     def residual_width(self) -> int:
+@@ -106,6 +107,14 @@ class QwenGeometry:
+     def ple_table_rows(self) -> int:
+         return self.ple_table_planes * self.ple_rows_per_plane
+
++    def ple_row_bytes_for(self, quant_mode: str) -> int:
++        from .checkpoint_schema import ple_mode_spec
++
++        return ple_mode_spec(quant_mode).row_bytes(self)
++
++    def ple_table_bytes_for(self, quant_mode: str) -> int:
++        return self.ple_table_rows * self.ple_row_bytes_for(quant_mode)
++
+     @property
+     def ple_row_bytes(self) -> int:
+         return self.ple_packed_width + self.ple_scale_width
+@@ -160,7 +169,11 @@ class QwenGeometry:
+             "ple_embed_dim": self.ple_embed_dim,
+             "ple_conv_kernel_size": 4,
+             "ple_layer_ids": [2],
+-            "ple_embedding_dtype": "nvfp4",
++            **(
++                {"ple_embedding_dtype": self.ple_embedding_dtype}
++                if self.ple_embedding_dtype is not None
++                else {}
++            ),
+             "mtp_num_hidden_layers": 1,
+         }
+
+@@ -247,6 +260,7 @@ QWEN4_35B_GEOMETRY = QwenGeometry(
+     norm_weight_dtypes=("F32", "BF16"),
+     strict_frontend_hashes=False,
+     dflash_capture_mixed_input=True,
++    ple_embedding_dtype=None,
+ )
+
+ GEOMETRIES = (QWEN38_GEOMETRY, QWEN4_35B_GEOMETRY)
+diff --git a/hyperflare_recipes/recipes/qwen38/moe.py b/hyperflare_recipes/recipes/qwen38/moe.py
+index 4eec122..060e424 100644
+--- a/hyperflare_recipes/recipes/qwen38/moe.py
++++ b/hyperflare_recipes/recipes/qwen38/moe.py
+@@ -97,6 +97,12 @@ class QwenMoeWeights:
+             if tiered_packer is not None
+             else loader.load_experts(layer, scale_scratch=scale_scratch)
+         )
++        experts_a4_prefill = False
++        if loader.force_moe_decode_a16:
++            from ignition.preparation.quantization import expert_format
++
++            fmt, _ = expert_format(loader.quantization, f"{TEXT_PREFIX}.layers.{layer}.mlp.experts")
++            experts_a4_prefill = fmt in ("nvfp4", "nvfp4_csf")
+         device = torch.device(loader.device)
+         is_sm120 = device.type == "cuda" and torch.cuda.get_device_capability(device) == (12, 0)
+         shared_replicated = (
+@@ -115,7 +121,7 @@ class QwenMoeWeights:
+             router,
+             experts,
+             shared,
+-            experts_a4_prefill=loader.force_moe_decode_a16,
++            experts_a4_prefill=experts_a4_prefill,
+             shared_replicated=shared_replicated,
+         )
+
+diff --git a/hyperflare_recipes/recipes/qwen38/mtp_weights.py b/hyperflare_recipes/recipes/qwen38/mtp_weights.py
+index 4cee406..977b012 100644
+--- a/hyperflare_recipes/recipes/qwen38/mtp_weights.py
++++ b/hyperflare_recipes/recipes/qwen38/mtp_weights.py
+@@ -197,6 +197,7 @@ class MTPWeights:
+                 del values
+             for mixer in (module.layers[0].attn_hyper_connection, module.layers[0].mlp_hyper_connection):
+                 packed_down_projection(mixer)
++            mtp_kv_scales = loader.load_qsa_kv_scales("mtp.layers.0.self_attn")
+             shared = loader.load_shared()
+             moe = QwenMoeWeights(loader.load_tensor("mtp.layers.0.mlp.gate.weight"),
+                                 loader.load_experts(), shared)
+@@ -210,6 +211,7 @@ class MTPWeights:
+         attention_module.register_buffer("packed_qkv", qkv, persistent=False)
+         attention = {"qkv_proj": qkv, **{name: attention_module.get_submodule(name).weight
+                      for name in ("o_proj", "indexer.index_qk_proj")}}
++        attention.update(mtp_kv_scales)
+         # Drafts read the vocabulary through an NVFP4 copy of the BF16 head: a proposal
+         # distribution only has to be the q that generated it; verification keeps BF16.
+         draft_head = nvfp4_draft_head(lm_head_weight)
+diff --git a/hyperflare_recipes/recipes/qwen38/ple.py b/hyperflare_recipes/recipes/qwen38/ple.py
+index 0993665..502f876 100644
+--- a/hyperflare_recipes/recipes/qwen38/ple.py
++++ b/hyperflare_recipes/recipes/qwen38/ple.py
+@@ -373,11 +373,8 @@ def _read_small(manifest: CheckpointManifest, name: str) -> torch.Tensor:
+         return source.get_tensor(name).clone()
+
+
+-def _ple_is_fp8(manifest: CheckpointManifest) -> bool:
+-    return f"{PLE_PREFIX}.ngram_embedding.weight_scale" in manifest.tensors
+-
+-
+-def _caps(config: dict, device, tokens: int, sequences: int, *, rank=0, world_size=1, quant_mode: str = "nvfp4_group16"):
++def _caps(config: dict, device, tokens: int, sequences: int, *, rank=0, world_size=1,
++          quant_mode: str = "nvfp4_group16"):
+     eos = config["eos_token_id"]
+     return ple_embedding.Caps(
+         device=device,
+@@ -400,11 +397,14 @@ def _caps(config: dict, device, tokens: int, sequences: int, *, rank=0, world_si
+
+ def table_layout(manifest: CheckpointManifest, device, *, rank=0, world_size=1):
+     """Validate exact checkpoint geometry without allocating its table."""
++    from ignition.preparation.quantization import quantized_layers
++    from .checkpoint_schema import ple_mode_spec, ple_quant_mode
++
+     g = manifest.geometry
+-    fp8 = _ple_is_fp8(manifest)
+-    config = json.loads((manifest.snapshot / "config.json").read_text())["text_config"]
+-    caps = _caps(config, torch.device(device), 1, 1, rank=rank, world_size=world_size,
+-                 quant_mode="fp8_e4m3_per_tensor" if fp8 else "nvfp4_group16")
++    full_config = json.loads((manifest.snapshot / "config.json").read_text())
++    config = full_config["text_config"]
++    spec = ple_mode_spec(ple_quant_mode(quantized_layers(full_config)))
++    caps = _caps(config, torch.device(device), 1, 1, rank=rank, world_size=world_size, quant_mode=spec.quant_mode)
+     geometry = ple_embedding.compute_geometry(
+         caps,
+         prime_sizes=_read_small(manifest, f"{PLE_PREFIX}.ngram_heads_vocab_sizes"),
+@@ -412,17 +412,16 @@ def table_layout(manifest: CheckpointManifest, device, *, rank=0, world_size=1):
+         multipliers=_read_small(manifest, f"{PLE_PREFIX}.layer_multipliers"),
+     )
+     layout = ple_embedding.storage_layout(caps, geometry=geometry)
+-    if fp8:
+-        if getattr(layout, "weight_scale_shape", None) not in (None, (0,), (1,)):
+-            raise ValueError(f"FP8 PLE layout unexpectedly requested scale plane {layout.weight_scale_shape}")
+-        if layout.weight_shape != (g.ple_table_rows // world_size, g.ple_embedding_width):
+-            raise ValueError(
+-                f"FP8 PLE checkpoint requires {g.ple_table_planes} planes totaling {g.ple_table_rows} rows"
+-            )
+-    elif (
+-        layout.weight_shape != (g.ple_table_rows // world_size, g.ple_packed_width)
+-        or layout.weight_scale_shape != (g.ple_table_rows // world_size, g.ple_scale_width)
+-    ):
++    expected_rows = g.ple_table_rows // world_size
++    scale_width = spec.scale_plane_width(g)
++    expected_scale_shapes = (
++        ((expected_rows, scale_width),) if scale_width is not None else (None, (0,), (1,))
++    )
++    ok = (
++        layout.weight_shape == (expected_rows, spec.weight_width(g))
++        and layout.weight_scale_shape in expected_scale_shapes
++    )
++    if not ok:
+         raise ValueError(
+             f"PLE checkpoint requires {g.ple_table_planes} packed planes totaling {g.ple_table_rows} rows"
+         )
+@@ -434,7 +433,7 @@ class PLETable:
+     config: dict
+     layout: ple_embedding.TableLayout
+     geometry: ple_embedding.GeometryTensors
+-    scale: torch.Tensor
++    scale: torch.Tensor | None
+     weights: torch.Tensor
+     scales: torch.Tensor | None
+     hashes: torch.Tensor
+@@ -454,25 +453,23 @@ class PLETable:
+
+         device = torch.device(device)
+         g = manifest.geometry
+-        fp8 = _ple_is_fp8(manifest)
+         config, layout = table_layout(manifest, device)
+-        if fp8:
+-            scale = _read_small(manifest, f"{PLE_PREFIX}.ngram_embedding.weight_scale")
+-            if scale.dtype != torch.bfloat16 or scale.shape != (1,) or not bool(torch.isfinite(scale.float()).all() & (scale.float() > 0).all()):
+-                raise ValueError("FP8 PLE global scale must be a finite positive BF16 scalar")
+-            plane_specs = (("weight", g.ple_embedding_width, "F8_E4M3"),)
+-            weight_cols = g.ple_embedding_width
+-            table_bytes = g.ple_fp8_bytes
+-        else:
+-            scale = _read_small(manifest, f"{PLE_PREFIX}.ngram_embedding.weight_scale_2")
+-            if scale.dtype != torch.float32 or scale.shape != (1,) or not bool(torch.isfinite(scale).all() & (scale > 0).all()):
+-                raise ValueError("PLE global scale must be a finite positive FP32 scalar")
+-            plane_specs = (
+-                ("weight", g.ple_packed_width, "U8"),
+-                ("weight_scale", g.ple_scale_width, "F8_E4M3"),
+-            )
+-            weight_cols = g.ple_packed_width
+-            table_bytes = g.ple_table_bytes
++        from .checkpoint_schema import ple_mode_spec
++
++        quant_mode = layout.caps.quant_mode
++        spec = ple_mode_spec(quant_mode)
++        scale = _read_small(manifest, f"{PLE_PREFIX}.ngram_embedding.{spec.global_scale_tensor}")
++        allowed_scale_dtypes = (torch.float32,) if spec.quant_mode == "nvfp4_group16" else (torch.bfloat16, torch.float32)
++        if scale.dtype not in allowed_scale_dtypes or scale.shape != (1,) or not bool(torch.isfinite(scale).all() & (scale > 0).all()):
++            raise ValueError(f"PLE global scale ({spec.quant_mode}) must be a finite positive scalar")
++        global_scale = float(scale.item())
++        if spec.quant_mode == "fp8_e4m3_per_tensor":
++            scale = scale.to(torch.bfloat16)
++        weight_row_bytes = spec.weight_width(g)
++        scale_row_bytes = spec.scale_plane_width(g)
++        plane_specs = (("weight", weight_row_bytes, spec.weight_dtype),) + (
++            (("weight_scale", scale_row_bytes, spec.scale_plane_dtype),) if spec.scale_plane_dtype is not None else ()
++        )
+         sources = []
+         with phase(progress, "Prepare embedding tables") as stage:
+             for suffix, columns, dtype in plane_specs:
+@@ -501,30 +498,36 @@ class PLETable:
+                     prefetch_mailbox.host_view.zero_()
+                 ready = torch.cuda.Event(external=True)
+                 ready.record(torch.cuda.current_stream(device))
+-                scales_buf = None if fp8 else torch.zeros((tokens * heads, g.ple_scale_width), dtype=torch.uint8, device=device)
++                device_scale = (
++                    None if scale is None
++                    else persistent_empty(scale.shape, scale.dtype, device).copy_(scale)
++                )
++                device_scales = (
++                    None if scale_row_bytes is None
++                    else torch.zeros((tokens * heads, scale_row_bytes), dtype=torch.uint8, device=device)
++                )
+                 table = cls(config, layout, ple_embedding.allocate_geometry(layout.geometry, device=device,
+                     allocate=persistent_empty),
+-                    persistent_empty(scale.shape, scale.dtype, device).copy_(scale),
+-                    torch.zeros((tokens * heads, weight_cols), dtype=torch.uint8, device=device),
+-                    scales_buf,
++                    device_scale,
++                    torch.zeros((tokens * heads, weight_row_bytes), dtype=torch.uint8, device=device),
++                    device_scales,
+                     torch.full((tokens, heads), -1, dtype=torch.int64, device=device), mailbox, ready, tuple(sources),
+-                    float(scale.float().item()), prefetch_mailbox=prefetch_mailbox)
++                    global_scale, prefetch_mailbox=prefetch_mailbox)
+             except BaseException:
+                 if prefetch_mailbox is not None:
+                     prefetch_mailbox.close()
+                 mailbox.close()
+                 raise
+-            stage.update(f"{table_bytes / (1 << 30):.1f} GiB table")
++            stage.update(f"{g.ple_table_bytes_for(quant_mode) / (1 << 30):.1f} GiB table")
+         return table
+
+     def buffers(self):
+-        out = dict(ple_weights=self.weights, ple_hashes=self.hashes,
+-                   ple_requests=self.mailbox.device_view,
+-                   **({"ple_prefetch": self.prefetch_mailbox.device_view} if self.prefetch_mailbox is not None else {}),
+-                   **self.timings.buffers())
+-        if self.scales is not None:
+-            out["ple_scales"] = self.scales
+-        return out
++        return dict(ple_weights=self.weights,
++                    **({"ple_scales": self.scales} if self.scales is not None else {}),
++                    ple_hashes=self.hashes,
++                    ple_requests=self.mailbox.device_view,
++                    **({"ple_prefetch": self.prefetch_mailbox.device_view} if self.prefetch_mailbox is not None else {}),
++                    **self.timings.buffers())
+
+     def events(self):
+         return {"ple_ready": self.ready.cuda_event}
+@@ -538,22 +541,25 @@ class PLETable:
+             hashes[target] = list(getattr(self.layout.geometry, name))
+         weight_shape = getattr(self.layout, "weight_shape", None)
+         caps = self.layout.caps
+-        fp8 = self.scales is None
++        quant_mode = getattr(caps, "quant_mode", "nvfp4_group16")
+         if weight_shape is not None:
+             table_rows = weight_shape[0] * getattr(caps, "tp_size", 1)
+             embedding_width = caps.embedding_dim // caps.head_count
+         else:
+             table_rows = TABLE_ROWS
+             embedding_width = 160
+-        table = dict(layer=1, rows=table_rows, embedding_width=embedding_width,
+-            scale_block=0 if fp8 else 16,
+-            encoding="FP8_E4M3_GLOBAL" if fp8 else "NVFP4_E4M3_GLOBAL",
+-            weight_buffer="ple_weights", scale_buffer="" if fp8 else "ple_scales",
++        from .checkpoint_schema import ple_mode_spec
++
++        spec = ple_mode_spec(quant_mode)
++        scale_fields = dict(global_scale=self.global_scale)
++        if spec.scale_plane_dtype is not None:
++            scale_fields["scale_buffer"] = "ple_scales"
++        table = dict(layer=1, rows=table_rows, embedding_width=embedding_width, scale_block=spec.scale_block,
++            encoding=spec.encoding, weight_buffer="ple_weights",
+             hash_buffer="ple_hashes", ready_event="ple_ready", request_buffer="ple_requests",
+             **({"prefetch_buffer": "ple_prefetch"} if self.prefetch_mailbox is not None else {}),
+-            global_scale=self.global_scale, hash=hashes)
+-        plane_names = ("weights",) if fp8 else ("weights", "scales")
+-        for name, sources in zip(plane_names, self.sources, strict=True):
++            **scale_fields, hash=hashes)
++        for name, sources in zip(spec.plane_names, self.sources, strict=True):
+             table[name] = [dict(path=str(source.path), offset=source.offset, nbytes=source.nbytes)
+                            for source in sources]
+         return dict(pad_token_id=self.layout.caps.eos_token_id,
+diff --git a/hyperflare_recipes/recipes/qwen38/recipe.py b/hyperflare_recipes/recipes/qwen38/recipe.py
+index a9988cf..70b461a 100644
+--- a/hyperflare_recipes/recipes/qwen38/recipe.py
++++ b/hyperflare_recipes/recipes/qwen38/recipe.py
+@@ -356,15 +356,38 @@ QWEN4_35B_RECIPE = Recipe(
+                 "presence_penalty": SamplingRange(0., 2.)},
+     ),
+     checkpoints=(
+-        Checkpoint(
++        Qwen38Checkpoint(
+             alias="qwen4-35b-a3b",
+-            repository="/data/models/Qwen4-35B-A3B-NVFP4",
+-            revision="local",
++            repository="local-inference-lab/Qwen4-35B-A3B-NVFP4",
++            revision="42496ec4a707b56858943534cf3cd5b5aab93f15",
++            architecture=QWEN4_35B_GEOMETRY.architecture,
++            stored_bytes=45_621_909_066,
++            device_bytes=25_141_450_314,
++            draft_bytes=1_717_249_536,
++            expansion_bytes=0,
++            bf16_mtp_experts=True,
++        ),
++        Qwen38Checkpoint(
++            alias="qwen4-35b-a3b-mxfp8",
++            repository="eidonix/Qwen4-35B-A3B-MXFP8",
++            revision="f1feaf4809b74ff9cb0e1db87f6946a115f4b3d5",
++            architecture=QWEN4_35B_GEOMETRY.architecture,
++            stored_bytes=60_740_793_778,
++            device_bytes=40_260_335_026,
++            draft_bytes=1_717_249_536,
++            expansion_bytes=0,
++            bf16_mtp_experts=True,
++        ),
++        Qwen38Checkpoint(
++            alias="qwen4-35b-a3b-hybrid",
++            repository="eidonix/Qwen4-35B-A3B-NVFP4-MXFP8-Hybrid",
++            revision="4590c68c1b492faeb5385458e517aa9746225192",
+             architecture=QWEN4_35B_GEOMETRY.architecture,
+-            stored_bytes=34_996_217_972,
+-            device_bytes=23_475_959_640,
+-            draft_bytes=559_624_704,
+-            expansion_bytes=904_761_704,
++            stored_bytes=41_216_665_708,
++            device_bytes=29_696_407_660,
++            draft_bytes=1_717_249_536,
++            expansion_bytes=0,
++            bf16_mtp_experts=True,
+         ),
+     ),
+     context=QWEN4_35B_GEOMETRY.max_position_embeddings,
+diff --git a/hyperflare_recipes/recipes/qwen38/weights.py b/hyperflare_recipes/recipes/qwen38/weights.py
+index 4c1c49d..56d74d0 100644
+--- a/hyperflare_recipes/recipes/qwen38/weights.py
++++ b/hyperflare_recipes/recipes/qwen38/weights.py
+@@ -205,6 +205,11 @@ class QwenWeightLoader(DirectWeightLoader):
+             "o_proj": self.load_linear(f"{prefix}.o_proj", columns=self.shard.partition(g.qsa_o_proj_width)),
+             "indexer.index_qk_proj": self.load_linear(f"{prefix}.indexer.index_qk_proj"),
+         }
++        out.update(self.load_qsa_kv_scales(prefix))
++        return out
++
++    def load_qsa_kv_scales(self, prefix: str) -> dict[str, torch.Tensor]:
++        scales = {}
+         k_scale_name = f"{prefix}.k_proj.k_scale"
+         v_scale_name = f"{prefix}.v_proj.v_scale"
+         has_k, has_v = k_scale_name in self._sources, v_scale_name in self._sources
+@@ -218,8 +223,8 @@ class QwenWeightLoader(DirectWeightLoader):
+                 scale = self.load_tensor(name, temporary=True).reshape(1).to(torch.float32)
+                 if not bool(torch.isfinite(scale).all() and (scale > 0).all()):
+                     raise CheckpointError(f"{name}: KV cache scale must be finite and positive")
+-                out[key] = persistent_copy(scale)
+-        return out
++                scales[key] = persistent_copy(scale)
++        return scales
+
+     def load_experts(
+         self, layer: int, *, expert_ids: Sequence[int] | None = None,
+@@ -238,6 +243,13 @@ class QwenWeightLoader(DirectWeightLoader):
+         prefix = f"{TEXT_PREFIX}.layers.{layer}.mlp.experts"
+         fmt, mode = expert_format(self.quantization, prefix)
+         activation_options = {}
++        if fmt == "mxfp8":
++            return self.load_mxfp8_experts(
++                tuple(f"{prefix}.{expert}" for expert in ids),
++                hidden_size=g.hidden_size,
++                intermediate_size=g.moe_intermediate_size,
++                intermediate_range=self.shard.partition(g.moe_intermediate_size, alignment=32),
++            )
+         if self.force_moe_decode_a16:
+             if fmt not in ("nvfp4", "nvfp4_csf"):
+                 raise ValueError("force_moe_decode_a16 requires calibrated NVFP4 routed experts")
