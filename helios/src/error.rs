@@ -140,6 +140,8 @@ pub enum FrontendError {
     ImageDecode(Failure),
     #[error(transparent)]
     Input(Failure),
+    #[error("tool parameter opener is duplicated")]
+    MalformedToolCall,
 }
 
 #[derive(Debug, Clone, thiserror::Error)]
