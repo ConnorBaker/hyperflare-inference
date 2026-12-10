@@ -8,12 +8,12 @@ the host driver. Run the Nix commands from the Hyperflare checkout.
 
 The `qwen4-35b-a3b-hybrid` recipe selects
 `eidonix/Qwen4-35B-A3B-NVFP4-MXFP8-Hybrid`. Ignition downloads the checkpoint
-and exports a signed GB10 core for up to four active sequences, seven MTP draft
-tokens per round, and a 1,048,576-token maximum sequence.
+and exports a signed GB10 core prepared for up to eight active sequences, seven
+MTP draft tokens per round, and a 1,048,576-token maximum sequence.
 
 ```sh
 nix run .#ignition -- export qwen4-35b-a3b-hybrid \
-  --gpus 0 --max-concurrency 4 --prefill-chunk-size 2048 \
+  --gpus 0 --max-concurrency 8 --prefill-chunk-size 2048 \
   --speculative-method mtp --mtp-draft-tokens 7 \
   --mtp-expert-quantization nvfp4 --force-moe-decode-a16 \
   --autotune-effort off
@@ -28,8 +28,12 @@ The export can be reused across server restarts.
 core=/path/from/exported-cache-entry/model.safetensors
 nix run .#flare -- run "$core" \
   --gpus 0 --host 127.0.0.1 --port 18187 \
-  --max-concurrency 4 --mtp-draft-tokens 2 \
-  --memory-limit 80g --kv-cache-limit concurrency \
+  --max-concurrency 6 --mtp-draft-tokens 2 \
+  --memory-limit 104g --kv-cache-limit concurrency \
+  --prefix-cache-disk "$HOME/.cache/flare/prefix-cache" \
+  --lossless-kv-compression cpu \
+  --prefix-cache-drain-on-shutdown \
+  --embedding-table-cache-size 4G \
   --scheduler-policy balanced \
   --served-model-name qwen4-hybrid
 ```
@@ -40,16 +44,40 @@ configuration path, supply its adjacent `development-publisher.json` with
 `--publisher-keys`. See [local development signing](cli-design.md#signing-and-local-development).
 
 The runtime limits for concurrency and MTP draft depth must fit the graph
-catalog captured during export. Four concurrent requests share the physical KV
-budget. The runtime sizes this shared pool from the memory available under
-`--memory-limit` when `--kv-cache-limit concurrency` is selected. The 80 GiB
-limit yielded roughly 4.19 million KV tokens in the four-slot configuration
-on a 128 GB Spark. Inspect the KV allocation in the startup log when serving
-alongside other workloads. For four 512K clients, leave headroom for cached
-prefixes in addition to the four active sequences. A request with a new long
-prefix can take minutes before the first token. Follow-ups can reuse a cached
-prefix while it remains resident. Check `usage.prompt_tokens_details.cached_tokens`
-in a Chat Completions response to verify the hit.
+catalog captured during export. Request storage rounds the export concurrency
+up to the next power of two, and the catalog captures every batch capacity
+through that value: capacity eight captures batches one, two, four, six, and
+eight. Serving rounds each round's active-request count up to a captured batch
+capacity, so six concurrent requests run on the batch-six graphs.
+
+Six concurrent requests share the physical KV budget. With
+`--kv-cache-limit concurrency` the runtime sizes the shared pool as one prepared
+context plus draft storage per slot: six slots hold 6 × (1,048,576 + 64) =
+6,291,840 tokens. The 104 GiB memory limit must cover the recipe's 27.7 GiB of
+device weight bytes, the pool, the 4 GiB embedding row cache, and execution
+storage. The four-slot deployment used close to its 80 GiB limit; the two
+added slots and the larger row cache add roughly 21-25 GiB at that
+deployment's KV density, implying a total near 101-105 GiB. The startup log's
+memory report is the arbiter: if the report shows the allocation cannot be met
+under the limit, raise it (the host has 121 GiB and this deployment assumes no
+other significant workload) or lower `--max-concurrency`.
+
+Evicted checkpoints are retained in the disk tier and restored when a later
+request matches their prefix, instead of being discarded and re-prefilled. The
+disk limit defaults to 10% of free space on the target filesystem at startup;
+set `--prefix-cache-disk-limit` to pin it. `--lossless-kv-compression cpu`
+compresses checkpoint bytes at the VRAM-to-DRAM boundary with a bit-exact
+predictor and Zstandard frames on a bounded CPU pool; it reserves no GPU memory
+and is the documented compression option for unified-memory GPUs
+([tiered prefix cache offload](prefix-cache-offload.md)). The embedding row
+cache defaults to 1 GiB on unified memory and is committed before KV sizing;
+`--embedding-table-cache-size 4G` reduces eviction-driven disk reads. A request
+with a new long prefix can take minutes before the first token. Follow-ups can
+reuse a cached prefix while it remains resident, and a disk-tier restore
+replaces re-prefill for an evicted prefix. Check
+`usage.prompt_tokens_details.cached_tokens` in a Chat Completions response to
+verify the hit. This flag set has not yet run on the Spark deployment;
+docs/TODO.txt records the pending qualification.
 
 The serve command uses two MTP draft tokens per round. In a single-Spark CUDA 13.5
 comparison at 512 output tokens per request, the median GPU decode rates
@@ -62,7 +90,9 @@ request queueing.
 From another terminal on the Spark, check the model and send a generation
 request. A nonzero accepted-draft counter confirms MTP accepted proposals.
 `flare_active_requests` shows how many requests are active when you sample it.
-Run requests from separate clients at the same time to use multiple slots.
+Run requests from separate clients at the same time to use multiple slots. With
+a disk tier configured, the startup log reports the host prefix cache
+preparation (directory, disk limit, intake slots).
 
 ```sh
 curl --fail http://127.0.0.1:18187/v1/models
@@ -70,7 +100,7 @@ curl --fail http://127.0.0.1:18187/v1/chat/completions \
   -H 'Content-Type: application/json' \
   -d '{"model":"qwen4-hybrid","messages":[{"role":"user","content":"Explain how a SQLite transaction works."}],"max_tokens":256}'
 curl --fail --silent http://127.0.0.1:18187/metrics |
-  grep -E '^flare_(accepted_draft_tokens_total|draft_request_rounds_total|active_requests) '
+  grep -E '^flare_(accepted_draft_tokens_total|draft_request_rounds_total|active_requests|host_cache_stored_total|host_cache_hits_total) '
 ```
 
 ## Connect from another machine
@@ -165,13 +195,13 @@ CODEX_HOME="$HOME/.config/codex-qwen4" codex
 CODEX_HOME="$HOME/.config/codex-qwen4" codex exec "Summarize this repository."
 ```
 
-The catalog enables the Flare grammar for the native `apply_patch` tool. Flare
-validates completed custom-tool input against that grammar and fails the whole
-response when generated patch text does not match, while generation is not
-constrained to the grammar; a malformed generated patch can therefore end the
-stream (docs/TODO.txt). Codex parses the patch itself and returns a recoverable
-error to the model when the tool is advertised as text instead, so a local
-forwarding proxy that rewrites the tool's `format` from `grammar` to `text` in
-`/v1/responses` requests selects that route. Codex can also execute shell tools
-on the client. See [Flare client configuration](api.md) and the
+The catalog enables the Flare grammar for the native `apply_patch` tool.
+Helios compiles a declared custom-tool grammar at admission as a validity check
+and delivers completed custom-tool input as generated; generation is not
+constrained to the grammar, and the declaring client owns input validation
+(docs/api.md). Codex parses the patch itself and returns a recoverable error to
+the model when generated patch text does not match, so a malformed patch no
+longer ends the response. The delivered-input behavior is not yet qualified on
+this deployment (docs/TODO.txt). Codex can also execute shell tools on the
+client. See [Flare client configuration](api.md) and the
 [Codex configuration reference](https://developers.openai.com/codex/config-reference/).
