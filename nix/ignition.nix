@@ -73,7 +73,7 @@ let
     cargoDeps = rustPlatform.importCargoLock {
       lockFile = src + "/heliopause/Cargo.lock";
       outputHashes = {
-        "deepseek-recipe-0.2.0" = "sha256-KaGhujAfiL1TWO9WNOfmQwyyUGZ9SGBL/Y34UYSt9MU=";
+        "deepseek-recipe-0.2.0" = "sha256-cmZpbO+W4IkX6zhj6xSlhiNar/kDFX8LGG+CsFaPUcE=";
       };
     };
     build-system = [ rustPlatform.maturinBuildHook ];
