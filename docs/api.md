@@ -307,6 +307,9 @@ and `server/output.rs` accumulates neutral output events for JSON and SSE.
   `</tool_call>`), and `TAGGED_JSON` (complete JSON object, `arguments`
   object/JSON-object string/null/omitted `{}`). Bare headers, undecided openers,
   unclosed args, strict calls, and limit/stop-truncated calls never recover.
+  A wrapped call to an available function with a duplicated
+  `<parameter<parameter=` opener fails output processing. Chat Completions and
+  Responses report `malformed_tool_call` as the error code.
   Literal outer closers inside non-JSON values stay argument text under the
   `1 MiB` bound. Qwen strips one leading/trailing wrapping newline from
   parameter values; MiMo keeps values verbatim. XTML retains the original text
