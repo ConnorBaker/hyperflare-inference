@@ -1,3 +1,17 @@
+[ ] Qualify MTP draft depth for long-context coding serving on the
+    qwen4-35b-a3b-hybrid recipe. The Spark serve guidance uses two draft
+    tokens per round; no recorded measurement covers seven-draft serving
+    on long coding sessions. Close when paired two-draft and seven-draft
+    runs of a long-context coding task complete with defined independent
+    checks, a recorded client configuration, and preserved run artifacts.
+
+[ ] Diagnose the long-prompt prefill stall in balanced scheduling under sustained
+    decode. On a single Spark, a cold 519,109-token Qwen4 prompt paused with
+    about 965 tokens left at both 2,048 and 4,096 prefill chunk sizes while three
+    incumbent streams continued to decode. Close when the native scheduler
+    test for long prefill under sustained decode passes with all three incumbent
+    streams still emitting at first output.
+
 [ ] Run end-to-end `flare run <core> --prefix-cache-memory <size> --prefix-cache-disk <dir>`
     A/B startup timing checks against `main` under Linux THP `enabled=madvise,
     defrag=madvise` on fragmented and unfragmented memory, plus live RDMA

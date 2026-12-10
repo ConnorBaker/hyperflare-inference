@@ -90,6 +90,10 @@ requires authentication, accept the repository terms and sign in with
 Flare's [publisher verification] applies during download and startup. To
 serve a different prepared core, run `nix run .#flare -- run /path/to/core`.
 
+See [Qwen4 with MTP on DGX Spark](docs/qwen4-spark.md) to export the Qwen4
+hybrid checkpoint, serve four concurrent requests, and connect FreeHand or
+Codex from a second machine.
+
 [GB10 core]: https://huggingface.co/local-inference-lab/Qwen3.8-Flash-Next-FLARE/tree/gb10
 [publisher verification]: docs/signing.md
 
