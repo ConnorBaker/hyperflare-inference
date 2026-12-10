@@ -1,0 +1,131 @@
+{
+  description = "Hyperflare native inference server";
+
+  inputs.nixpkgs.url = "github:NixOS/nixpkgs/master";
+
+  outputs =
+    { nixpkgs, ... }:
+    let
+      forLinux = nixpkgs.lib.genAttrs [
+        "aarch64-linux"
+        "x86_64-linux"
+      ];
+
+      artifacts = forLinux (
+        system:
+        let
+          pkgs = nixpkgs.legacyPackages.${system};
+          inherit (pkgs) lib;
+
+          flare = pkgs.rustPlatform.buildRustPackage {
+            pname = "flare-inference";
+            version = "0.6.1";
+
+            src = lib.fileset.toSource {
+              root = ./.;
+              fileset = lib.fileset.unions [
+                ./eos
+                ./flare
+                ./flare-cli
+                ./helios
+                ./selene
+                ./selene-manager
+                ./packaging/debian/flare.1
+                ./LICENSE
+                ./NOTICE
+              ];
+            };
+
+            cargoRoot = "flare-cli";
+            buildAndTestSubdir = "flare-cli";
+            cargoHash = "sha256-LLsinZn629ZlTJPeTXpjVGcDI38+WVmBZel+X4GZUAU=";
+            cargoBuildFlags = [
+              "--bin"
+              "flare"
+            ];
+
+            nativeBuildInputs = [
+              pkgs.addDriverRunpath
+              pkgs.cmake
+              pkgs.nasm
+              pkgs.pkg-config
+              pkgs.protobuf
+            ];
+            buildInputs = [
+              pkgs.oniguruma
+              pkgs.zstd
+            ]
+            ++ lib.optionals pkgs.stdenv.hostPlatform.isAarch64 [ pkgs.rdma-core ];
+
+            # Flare opens the driver and the Spark RDMA library at runtime.
+            postFixup = ''
+              addDriverRunpath "$out/bin/flare"
+              ${lib.optionalString pkgs.stdenv.hostPlatform.isAarch64 ''
+                patchelf --add-rpath "${lib.getLib pkgs.rdma-core}/lib" "$out/bin/flare"
+              ''}
+            '';
+
+            postInstall = ''
+              install -Dm644 LICENSE "$out/share/doc/flare/LICENSE"
+              install -Dm644 NOTICE "$out/share/doc/flare/NOTICE"
+              install -Dm644 helios/licenses/PyTorch.txt "$out/share/doc/flare/licenses/PyTorch.txt"
+              install -Dm644 packaging/debian/flare.1 "$out/share/man/man1/flare.1"
+            '';
+
+            meta = {
+              description = "Native server for prepared Hyperflare model cores";
+              license = lib.licenses.asl20;
+              mainProgram = "flare";
+              platforms = [ system ];
+            };
+          };
+
+          flare-app = pkgs.writeShellApplication {
+            name = "flare";
+            inherit (flare) meta;
+            text = ''
+              server=${lib.getExe flare}
+              if command -v nixglhost >/dev/null; then
+                exec nixglhost -- "$server" "$@"
+              fi
+              exec "$server" "$@"
+            '';
+          };
+
+          serve-fp4-local = pkgs.writeShellApplication {
+            name = "flare-serve-fp4-local";
+            meta.description = "Serve the GB10 Qwen FP4-Local core";
+            text = ''
+              exec ${lib.getExe flare-app} run local-inference-lab/Qwen3.8-Flash-Next-FLARE \
+                --revision gb10 --gpus 0 --host 127.0.0.1 --port 18080 \
+                --embedding-table-storage disk "$@"
+            '';
+          };
+
+          mkApp = program: {
+            type = "app";
+            program = lib.getExe program;
+            meta.description = program.meta.description;
+          };
+          sparkOnly = lib.optionalAttrs pkgs.stdenv.hostPlatform.isAarch64;
+        in
+        {
+          packages = {
+            default = flare;
+            inherit flare;
+          }
+          // sparkOnly { inherit serve-fp4-local; };
+
+          apps = {
+            default = mkApp flare-app;
+            flare = mkApp flare-app;
+          }
+          // sparkOnly { serve-fp4-local = mkApp serve-fp4-local; };
+        }
+      );
+    in
+    {
+      packages = builtins.mapAttrs (_: system: system.packages) artifacts;
+      apps = builtins.mapAttrs (_: system: system.apps) artifacts;
+    };
+}
