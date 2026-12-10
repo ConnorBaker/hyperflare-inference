@@ -22,6 +22,11 @@ nix run .#ignition -- export qwen4-35b-a3b-hybrid \
 Use the directory reported as `Exported cache entry` in the next command.
 The export can be reused across server restarts.
 
+To re-export on a host that already exported this checkpoint — for example to
+change export capacity — pass `--reuse-weights` to rebuild the graphs from the
+cached weights; see [re-exporting with cached
+weights](model-preparation.md#re-exporting-with-cached-weights).
+
 ## Serve and verify
 
 ```sh
