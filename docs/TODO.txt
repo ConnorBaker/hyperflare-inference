@@ -1,3 +1,15 @@
+[ ] Qualify the recommended Spark serving configuration on the Qwen4 Spark
+    deployment: six-slot concurrency under a 104 GiB memory limit, the
+    disk-only prefix-cache tier with ZKV1 CPU compression, and a 4 GiB
+    embedding row cache (docs/qwen4-spark.md). None of these settings has run
+    on the deployment; the disk tier is the disk-only configuration for
+    integrated GPUs specified in docs/prefix-cache-offload.md, and its derived
+    defaults are designed, not implemented, so the tiers are configured by
+    flags. Close when the service runs the documented flag set, the startup log
+    reports the host prefix cache preparation and the KV allocation, and
+    host-cache metrics show stored and restored checkpoints across concurrent
+    coding sessions.
+
 [ ] Qualify delivered-input custom-tool grammar behavior on the Spark
     deployment. Helios compiles a client-declared custom-tool grammar at
     admission and delivers completed input as generated; generation is not
