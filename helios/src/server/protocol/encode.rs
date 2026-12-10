@@ -160,7 +160,6 @@ pub(crate) struct Encoder {
     tool_choice: ToolChoice,
     parallel_tool_calls: bool,
     pub tool_limit_reached: bool,
-    tool_grammars: std::collections::HashMap<String, crate::grammar::TextGrammar>,
     strict_validators: std::collections::HashMap<String, crate::grammar::TextGrammar>,
     pending_strict_calls: Vec<Option<(usize, String, Option<String>, String)>>,
     prompts: Vec<PromptUsage>,
@@ -226,7 +225,6 @@ impl Encoder {
             tool_choice,
             parallel_tool_calls,
             tool_limit_reached: false,
-            tool_grammars: Default::default(),
             strict_validators: Default::default(),
             pending_strict_calls: vec![None; choices],
             prompts,
@@ -281,12 +279,6 @@ impl Encoder {
     }
     pub fn set_text_format(&mut self, format: Option<Value>) {
         self.text_format = format;
-    }
-    pub fn set_tool_grammars(
-        &mut self,
-        grammars: std::collections::HashMap<String, crate::grammar::TextGrammar>,
-    ) {
-        self.tool_grammars = grammars;
     }
     pub(crate) fn set_strict_validators(
         &mut self,
@@ -554,9 +546,6 @@ impl Encoder {
                             .map_err(|e| format!("invalid custom tool arguments: {e}"))?;
                         if !value.get("input").is_some_and(Value::is_string) {
                             return Err("custom tool input must be text".into());
-                        }
-                        if let Some(grammar) = self.tool_grammars.get(name) {
-                            grammar.validate(value["input"].as_str().unwrap())?;
                         }
                     }
                 }
