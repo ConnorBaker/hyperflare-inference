@@ -1,11 +1,13 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Concurrent streams through a native service with four slots and 4096-token prefill.
+"""Concurrent streams through a native service with four request slots.
 
 Set FLARE_RUN_CUDA_TESTS=1 and FLARE_SCHEDULER_TEST_URL to an otherwise idle
 service. Run against ordinary, fixed-width, and adaptive speculative execution.
 Printed measurements are client SSE arrival times and server counter deltas.
+The sustained-decode case also requires FLARE_SCHEDULER_LONG_PROMPT, a UTF-8
+prompt file that tokenizes to roughly 520,000 tokens on the served Qwen4 core.
 """
 
 import json
@@ -17,13 +19,14 @@ import urllib.request
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
+from pathlib import Path
 
 import pytest
 
 pytestmark = pytest.mark.skipif(
     os.environ.get("FLARE_RUN_CUDA_TESTS") != "1"
     or not os.environ.get("FLARE_SCHEDULER_TEST_URL"),
-    reason="requires an idle native service with four slots and 4096-token prefill",
+    reason="requires an idle native service with four request slots",
 )
 
 
@@ -74,23 +77,27 @@ def metrics(service):
         }
 
 
-def stream(service, request, barrier=None, cancel_after=None):
+def stream(service, request, barrier=None, cancel_after=None, *, options=None, stop=None):
     body = {
         "model": service[1],
         "messages": [{"role": "user", "content": request.prompt}],
-        "temperature": 1,
-        "top_p": 1,
-        "top_k": 0,
-        "min_p": 0,
-        "repetition_penalty": 1,
-        "presence_penalty": 0,
-        "frequency_penalty": 0,
         "seed": 42,
         "max_tokens": request.max_tokens,
-        "chat_template_kwargs": {"enable_thinking": False},
         "stream": True,
         "stream_options": {"include_usage": True},
     }
+    if options is None:
+        options = {
+            "temperature": 1,
+            "top_p": 1,
+            "top_k": 0,
+            "min_p": 0,
+            "repetition_penalty": 1,
+            "presence_penalty": 0,
+            "frequency_penalty": 0,
+            "chat_template_kwargs": {"enable_thinking": False},
+        }
+    body.update(options)
     if barrier:
         barrier.wait(timeout=10)
     request.started = time.monotonic()
@@ -102,6 +109,9 @@ def stream(service, request, barrier=None, cancel_after=None):
     done = False
     with urllib.request.urlopen(http, timeout=180) as response:
         for line in response:
+            if stop is not None and stop.is_set():
+                request.finished = time.monotonic()
+                return request
             if not line.startswith(b"data: "):
                 continue
             data = line[6:].strip()
@@ -115,7 +125,8 @@ def stream(service, request, barrier=None, cancel_after=None):
             for choice in event.get("choices", []):
                 if choice.get("finish_reason"):
                     request.finish_reason = choice["finish_reason"]
-                text = choice.get("delta", {}).get("content")
+                delta = choice.get("delta", {})
+                text = delta.get("content") or delta.get("reasoning_content") or delta.get("reasoning")
                 if text:
                     request.events.append((time.monotonic(), text))
                     request.first.set()
@@ -224,3 +235,70 @@ def test_cancel_and_reuse_slot(service):
         time.sleep(0.01)
     assert metrics(service)["flare_active_requests"] == 0
     measure(service, "after_cancel", [decode_request(f"decode-{i}") for i in range(4)])
+
+
+def test_long_prompt_reaches_first_output_under_sustained_decode(service):
+    prompt_path = os.environ.get("FLARE_SCHEDULER_LONG_PROMPT")
+    if not prompt_path:
+        pytest.skip("requires a Qwen4 prompt of approximately 520,000 tokens")
+    prompt = Path(prompt_path).read_text()
+    assert metrics(service)["flare_active_requests"] == 0
+    decodes = [
+        Stream(f"decode-{i}", f"Lane {i}. Print a long numbered guide to "
+               "5000 different Python expressions with one detailed paragraph each.", 24576)
+        for i in range(3)
+    ]
+    prefill = Stream("prefill-long", "FAIRNESS 520 archival workload.\n" + prompt, 16)
+    options = {
+        "reasoning_effort": "low",
+        "thinking_token_budget": 128,
+    }
+    stop = threading.Event()
+    with ThreadPoolExecutor(max_workers=4) as workers:
+        streams = [
+            workers.submit(stream, service, request, options={**options, "ignore_eos": True}, stop=stop)
+            for request in decodes
+        ]
+        try:
+            for request in decodes:
+                assert request.first.wait(timeout=30), request.name
+            time.sleep(2)
+            before_prefill = metrics(service)
+            cold = workers.submit(stream, service, prefill, options=options, stop=stop)
+            deadline = time.monotonic() + 900
+            last_progress = time.monotonic()
+            progress = before_prefill["flare_prefill_tokens_total"]
+            generated_at_progress = before_prefill["flare_generated_tokens_total"]
+            while not prefill.first.wait(timeout=1):
+                if cold.done():
+                    cold.result()
+                    pytest.fail("long prompt completed without visible output")
+                for job in streams:
+                    if job.done():
+                        job.result()
+                        pytest.fail("an incumbent exhausted its output budget")
+                current = metrics(service)
+                now = time.monotonic()
+                if current["flare_prefill_tokens_total"] != progress:
+                    progress = current["flare_prefill_tokens_total"]
+                    last_progress = now
+                    generated_at_progress = current["flare_generated_tokens_total"]
+                generated = int(current["flare_generated_tokens_total"] - generated_at_progress)
+                assert not (
+                    current["flare_active_requests"] == 4
+                    and progress > before_prefill["flare_prefill_tokens_total"]
+                    and now - last_progress >= 30
+                    and generated >= 256
+                ), f"prefill stalled at {int(progress)} aggregate prompt tokens while decoding {generated} tokens"
+                assert now < deadline, "long prompt exceeded the first-output deadline"
+            cold.result(timeout=30)
+            first_output = prefill.events[0][0]
+            deadline = time.monotonic() + 5
+            while any(request.events[-1][0] < first_output for request in decodes):
+                assert time.monotonic() < deadline, "an incumbent stopped streaming before first output"
+                time.sleep(0.05)
+            assert prefill.usage["prompt_tokens"] >= 500000
+            assert prefill.usage["prompt_tokens_details"]["cached_tokens"] == 0
+            print(json.dumps(prefill.measurement(), sort_keys=True))
+        finally:
+            stop.set()
