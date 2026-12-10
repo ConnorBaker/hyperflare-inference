@@ -123,7 +123,7 @@ body-read timeout (`helios/src/server/http.rs`). OpenAI/Responses errors use
 `REQUEST_TIMEOUT` (60 s body-read timeout), `413` `request_too_large`, `415`
 unsupported `Content-Encoding` (or compressed System One multipart), `429`
 `rate_limit_error` (HTTP admission slots full), `500` `server_error` /
-`api_error` (execution or tool/grammar validation failure), `503` (queue full,
+`api_error` (execution or tool validation failure), `503` (queue full,
 admission paused, or runtime unavailable).
 
 Streaming returns HTTP 200 after validation and bounded enqueue (post-enqueue
@@ -284,8 +284,9 @@ and `server/output.rs` accumulates neutral output events for JSON and SSE.
   system prompt instruction on Jinja/TMLv0 (none on DeepSeek V4/V4.1: thinking
   renders like `"auto"`, non-thinking opens the DSML block) and validates ≥1
   completed declared call (missing -> HTTP 500 or terminal SSE error).
-  Responses maps text custom tools via `{"input": string}` (post-completion
-  Lark/regex validation, unconstrained during generation) and flattens
+  Responses maps text custom tools via `{"input": string}` (unconstrained
+  during generation; a declared Lark/regex grammar is compiled at admission,
+  and completed input is delivered as generated) and flattens
   namespaces to unique `namespace__name` (400 on collision/duplicate; empty
   wrappers omitted). `parallel_tool_calls: false` / `disable_parallel_tool_use:
   true` discards any second call (before name check) and cancels at submission

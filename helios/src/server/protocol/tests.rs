@@ -52,12 +52,11 @@ fn encoder_with_parallel(protocol: Protocol, tool_choice: ToolChoice, parallel: 
         json!({}),
     )
 }
-/// A Responses encoder whose only tool takes free-form text and validates it
-/// against a grammar.
+/// A Responses encoder whose only tool takes free-form text.
 fn custom_tool_encoder(tool_choice: ToolChoice) -> Encoder {
     let mut tools = tools();
     tools[0].custom = true;
-    let mut encoder = Encoder::new(
+    let encoder = Encoder::new(
         Protocol::Responses,
         "test".into(),
         "model".into(),
@@ -73,17 +72,6 @@ fn custom_tool_encoder(tool_choice: ToolChoice) -> Encoder {
         true,
         json!({}),
     );
-    let compiler = crate::grammar::GrammarCompiler::new(
-        &crate::grammar::tests::byte_tokenizer(),
-        320,
-        &[256, 257],
-        &[],
-    )
-    .unwrap();
-    encoder.set_tool_grammars(std::collections::HashMap::from([(
-        "lookup".to_owned(),
-        compiler.compile_text("regex", "SELECT [a-z]+").unwrap(),
-    )]));
     encoder
 }
 fn events() -> Vec<Event> {
@@ -4262,8 +4250,7 @@ fn a_truncated_custom_call_closes_incomplete_without_failing_the_request() {
         Termination::Cancelled,
         Termination::ExecutionError,
     ] {
-        // The first partial parses but fails the grammar; the second does not
-        // parse at all.
+        // The first partial parses; the second does not parse at all.
         for partial in [r#"{"input":"nope"}"#, r#"{"input":"#] {
             let mut encoder = custom_tool_encoder(ToolChoice::Auto);
             let _ = encoder.start();
@@ -4351,6 +4338,47 @@ fn an_abandoned_function_call_reports_incomplete() {
         );
         assert_eq!(encoder.response()["output"], json!([]), "{cause:?}");
     }
+}
+
+#[test]
+fn a_completed_custom_call_is_delivered_as_generated() {
+    let mut encoder = custom_tool_encoder(ToolChoice::Auto);
+    let _ = encoder.start();
+    let opening = encoder
+        .apply(
+            0,
+            vec![
+                Event::ToolBegin {
+                    index: 0,
+                    name: "lookup".into(),
+                    id: Some("call_1".into()),
+                },
+                Event::ToolArguments {
+                    index: 0,
+                    text: r#"{"input":"*** Update File: notes.txt\n@@\n-old\n+new"}"#.into(),
+                },
+                Event::ToolEnd { index: 0 },
+            ],
+        )
+        .unwrap();
+    let frames = encoder.finish(0, Termination::Eos, 5, 0, None).unwrap();
+    let response = encoder.response().to_string();
+    assert!(response.contains("custom_tool_call"), "{response}");
+    assert!(response.contains("Update File"), "{response}");
+    // The completed call streams its full input before the final response.
+    let emitted = opening
+        .iter()
+        .filter_map(|frame| frame.event.as_deref())
+        .collect::<Vec<_>>()
+        .join(",");
+    assert!(
+        emitted.contains("response.custom_tool_call_input.done"),
+        "{emitted}"
+    );
+    assert!(
+        frames.iter().any(|frame| frame.event.as_deref() == Some("response.completed")),
+        "{frames:?}"
+    );
 }
 
 #[test]
