@@ -165,7 +165,13 @@ CODEX_HOME="$HOME/.config/codex-qwen4" codex
 CODEX_HOME="$HOME/.config/codex-qwen4" codex exec "Summarize this repository."
 ```
 
-The catalog enables the Flare grammar for the native `apply_patch` tool.
-Codex can also execute shell tools on the client. See
-[Flare client configuration](api.md) and the
+The catalog enables the Flare grammar for the native `apply_patch` tool. Flare
+validates completed custom-tool input against that grammar and fails the whole
+response when generated patch text does not match, while generation is not
+constrained to the grammar; a malformed generated patch can therefore end the
+stream (docs/TODO.txt). Codex parses the patch itself and returns a recoverable
+error to the model when the tool is advertised as text instead, so a local
+forwarding proxy that rewrites the tool's `format` from `grammar` to `text` in
+`/v1/responses` requests selects that route. Codex can also execute shell tools
+on the client. See [Flare client configuration](api.md) and the
 [Codex configuration reference](https://developers.openai.com/codex/config-reference/).
