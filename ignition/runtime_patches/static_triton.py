@@ -165,6 +165,7 @@ def _cuda_getstate(self):
 
 
 def replacements():
+    import torch
     from torch._inductor.runtime.static_triton_launcher import (
         StaticallyLaunchedCudaKernel,
         StaticallyLaunchedTritonKernel,
@@ -174,11 +175,12 @@ def replacements():
         StaticTritonCompileResult,
     )
 
+    metadata = "metadata" if torch.__version__ == "2.15.0" else "kernel.metadata"
     initialize = _replace(StaticallyLaunchedTritonKernel.__init__, (
         (
-            '    self.tensordesc_meta = getattr(kernel.metadata, "tensordesc_meta", None)\n'
+            f'    self.tensordesc_meta = getattr({metadata}, "tensordesc_meta", None)\n'
             '    self._has_tensordesc = False\n',
-            '    self.tensordesc_meta = getattr(kernel.metadata, "tensordesc_meta", None)\n'
+            f'    self.tensordesc_meta = getattr({metadata}, "tensordesc_meta", None)\n'
             '    self.launch_cooperative_grid = getattr(kernel.metadata, "launch_cooperative_grid", False)\n'
             '    self._has_tensordesc = False\n',
         ),

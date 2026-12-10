@@ -2481,10 +2481,13 @@ class ForwardCache:
         return selected
 
     def _allocation_sizes(self, path):
-        from torch._dynamo.aot_compile import AOTCompileUnpickler
+        from torch._dynamo import aot_compile
 
-        with Path(path).open('rb') as file:
-            compiled = AOTCompileUnpickler({}, file).load()
+        path = Path(path)
+        open_payload = getattr(aot_compile, '_open_aot_compile_payload', None)
+        payload_file = path.open('rb') if open_payload is None else open_payload(path.read_bytes())
+        with payload_file:
+            compiled = aot_compile.AOTCompileUnpickler({}, payload_file).load()
         deserializer, payload = compiled['compiled_fn']
         if deserializer != StorageBackend.deserialize_compile_artifacts:
             raise TypeError(f"{path} does not contain a Flare storage backend")
