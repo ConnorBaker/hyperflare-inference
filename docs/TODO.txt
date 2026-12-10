@@ -1,3 +1,17 @@
+[ ] Make a completed freeform custom-tool call that violates its declared
+    grammar recoverable for the client. Flare validates completed custom-tool
+    input against the client-declared Lark or regex grammar and fails the whole
+    response with server_error when the generated text does not match;
+    generation is not constrained to the grammar and no repair is attempted
+    (docs/api.md). Codex declares apply_patch as a freeform grammar tool, so a
+    malformed generated patch ends the stream before Codex's patch parser can
+    report the problem to the model. The failure was observed in Codex coding
+    runs against a Qwen4 Spark deployment, including one at 22,682 peak input
+    tokens. Close when the server constrains custom-tool generation to the
+    grammar, reports a grammar violation as a typed recoverable error, or a
+    client route that delivers completed input without the fatal validation is
+    qualified and documented.
+
 [ ] Qualify MTP draft depth for long-context coding serving on the
     qwen4-35b-a3b-hybrid recipe. The Spark serve guidance uses two draft
     tokens per round; no recorded measurement covers seven-draft serving
