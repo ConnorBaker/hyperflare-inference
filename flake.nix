@@ -53,7 +53,7 @@
 
             cargoRoot = "flare-cli";
             buildAndTestSubdir = "flare-cli";
-            cargoHash = "sha256-vipR/qVJwj+LC10o+fAmZHDa+9l+HEm5HuPKPLm0ucE=";
+            cargoHash = "sha256-h/Px5CzVG4Cz7D4R3GeNNJrq02h3ETRMsYhULyYqbPM=";
             cargoBuildFlags = [
               "--bin"
               "flare"
@@ -66,6 +66,7 @@
               pkgs.pkg-config
               pkgs.protobuf
             ];
+            nativeCheckInputs = [ pkgs.util-linux ];
             buildInputs = [
               pkgs.oniguruma
               pkgs.zstd
