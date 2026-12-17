@@ -74,6 +74,7 @@ let
       lockFile = src + "/heliopause/Cargo.lock";
       outputHashes = {
         "deepseek-recipe-0.2.0" = "sha256-cmZpbO+W4IkX6zhj6xSlhiNar/kDFX8LGG+CsFaPUcE=";
+        "tinymp4-0.1.0" = "sha256-ZxjeipIrEAkBY0hMi4UgB+iV9pFDFEtaz80cXaMHrSU=";
       };
     };
     build-system = [ rustPlatform.maturinBuildHook ];
