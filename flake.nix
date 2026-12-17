@@ -53,7 +53,7 @@
 
             cargoRoot = "flare-cli";
             buildAndTestSubdir = "flare-cli";
-            cargoHash = "sha256-h/Px5CzVG4Cz7D4R3GeNNJrq02h3ETRMsYhULyYqbPM=";
+            cargoHash = "sha256-O9zGBtoQT7RajNfOlvnqPT8GRaaUdEvMl3uk6zpKLZE=";
             cargoBuildFlags = [
               "--bin"
               "flare"
