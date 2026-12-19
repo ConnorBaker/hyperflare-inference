@@ -149,6 +149,15 @@ in
 pkgs.writeShellApplication {
   name = "ignition";
   meta.description = "Export Hyperflare cores with Nixpkgs PyTorch and CUDA";
+  # Runs the recipe CUDA tests and kernel profiling against the same Python stack
+  # the exporter uses.
+  passthru = {
+    inherit (pkgs) cudaPackages;
+    testEnv = python.withPackages (ps: [
+      recipePackage
+      ps.pytest
+    ]);
+  };
   runtimeInputs = [
     pkgs.cudaPackages.backendStdenv.cc
     pkgs.ninja
