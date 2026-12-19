@@ -7,17 +7,12 @@
       url = "github:local-inference-lab/hyperflare-recipes/d9800e9cef88856d78f84ab4ef0b371af951c47c";
       flake = false;
     };
-    flashinfer = {
-      url = "git+https://github.com/local-inference-lab/flashinfer.git?rev=d7013292938f0a2c4276254346e11776106613b3&submodules=1";
-      flake = false;
-    };
   };
 
   outputs =
     {
       nixpkgs,
       recipes,
-      flashinfer,
       ...
     }:
     let
@@ -129,7 +124,6 @@
               nixpkgs
               system
               recipes
-              flashinfer
               ;
             src = lib.fileset.toSource {
               root = ./.;

@@ -3,7 +3,6 @@
   system,
   src,
   recipes,
-  flashinfer,
 }:
 let
   pkgs = import nixpkgs {
@@ -52,8 +51,14 @@ let
 
       flashinfer-python = prev.flashinfer-python.overridePythonAttrs (old: {
         version = "0.7.3";
-        src = flashinfer;
-        patches = [ ./flashinfer-workspace.patch ];
+        src = pkgs.fetchFromGitHub {
+          owner = "local-inference-lab";
+          repo = "flashinfer";
+          rev = "5a4d39edab7bccf42982ec827b770aa4ee09b3a5";
+          fetchSubmodules = true;
+          hash = "sha256-P1d5oy9+ENWWV7Dr72a5dTxOy9WOzO2TXmrbXIfvnDA=";
+        };
+        patches = [ ./flashinfer-w8a8-mxfp8-allocate.patch ];
         dependencies = old.dependencies ++ [
           final.filelock
           final.portalocker
