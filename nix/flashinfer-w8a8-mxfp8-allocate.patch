@@ -1,0 +1,266 @@
+diff --git a/flashinfer/experimental/b12x/moe/_shared/kernels/w8a8/weights.py b/flashinfer/experimental/b12x/moe/_shared/kernels/w8a8/weights.py
+index 1e0850713..91df94abf 100644
+--- a/flashinfer/experimental/b12x/moe/_shared/kernels/w8a8/weights.py
++++ b/flashinfer/experimental/b12x/moe/_shared/kernels/w8a8/weights.py
+@@ -197,6 +197,8 @@ def prepare_w8a8_mxfp8_weights(
+     hidden_size: int,
+     intermediate_size: int,
+     activation: str = "silu",
++    allocate=None,
++    scale_allocate=None,
+ ) -> PreparedW8A8MXFP8Weights:
+     """Prepare W8A8 MXFP8 expert weights for the fused MoE kernel.
+ 
+@@ -216,6 +218,11 @@ def prepare_w8a8_mxfp8_weights(
+             established preparation math ``alpha = weight_scale_2 / a_gscale``,
+             so absent weight globals and unit activation scales give alpha 1.
+         activation: MoE nonlinearity (``"silu"``, ``"situ"``, or ``"relu2"``).
++        allocate / scale_allocate: optional ``(shape, *, dtype, device)``
++            allocators for the tensors this function creates: the runtime
++            alphas and the swizzled scale grids, respectively.  ``None``
++            allocates through PyTorch.  The value tensors are the caller's
++            own storage either way.
+     """
+     activation = normalize_moe_activation(activation)
+     if activation not in {"silu", "situ", "relu2"}:
+@@ -291,21 +298,27 @@ def prepare_w8a8_mxfp8_weights(
+         w2_scale_2 = torch.ones(
+             num_experts, dtype=torch.float32, device=w2_values.device
+         )
++
++    def _alpha_like(scale_2: torch.Tensor) -> torch.Tensor:
++        if allocate is None:
++            return torch.empty_like(scale_2)
++        return allocate(scale_2.shape, dtype=scale_2.dtype, device=scale_2.device)
++
++    w13_alpha = _alpha_like(w13_scale_2)
+     if a1_gscale is None:
+-        w13_alpha = w13_scale_2.clone()
++        w13_alpha.copy_(w13_scale_2)
+     else:
+         a1 = _validate_expert_scalars(
+             a1_gscale, name="a1_gscale", num_experts=num_experts
+         )
+-        w13_alpha = torch.empty_like(w13_scale_2)
+         torch.div(w13_scale_2, a1, out=w13_alpha)
++    w2_alpha = _alpha_like(w2_scale_2)
+     if a2_gscale is None:
+-        w2_alpha = w2_scale_2.clone()
++        w2_alpha.copy_(w2_scale_2)
+     else:
+         a2 = _validate_expert_scalars(
+             a2_gscale, name="a2_gscale", num_experts=num_experts
+         )
+-        w2_alpha = torch.empty_like(w2_scale_2)
+         torch.div(w2_scale_2, a2, out=w2_alpha)
+     for name, alpha in (("w13", w13_alpha), ("w2", w2_alpha)):
+         if not bool(torch.isfinite(alpha).all().item()):
+@@ -318,18 +331,29 @@ def prepare_w8a8_mxfp8_weights(
+     if is_gated and w13_split_halves(intermediate_size):
+         # The gate half begins mid-atom; swizzle each half on its own so both
+         # FC1 TMA descriptors address 128-row atoms from row zero.
+-        w13_sf_swizzled = torch.stack(
+-            [
+-                swizzle_block_scale(half.contiguous().view(torch.float8_e8m0fnu))
+-                for half in (
+-                    w13_grid[:, :intermediate_size],
+-                    w13_grid[:, intermediate_size:],
+-                )
+-            ]
+-        )
++        halves = [
++            swizzle_block_scale(half.contiguous().view(torch.float8_e8m0fnu))
++            for half in (
++                w13_grid[:, :intermediate_size],
++                w13_grid[:, intermediate_size:],
++            )
++        ]
++        if scale_allocate is None:
++            w13_sf_swizzled = torch.stack(halves)
++        else:
++            w13_sf_swizzled = scale_allocate(
++                (2, *halves[0].shape), dtype=halves[0].dtype, device=halves[0].device
++            )
++            for index, half in enumerate(halves):
++                w13_sf_swizzled[index].copy_(half)
++        del halves
+     else:
+-        w13_sf_swizzled = swizzle_block_scale(w13_grid.view(torch.float8_e8m0fnu))
+-    w2_sf_swizzled = swizzle_block_scale(w2_grid.view(torch.float8_e8m0fnu))
++        w13_sf_swizzled = swizzle_block_scale(
++            w13_grid.view(torch.float8_e8m0fnu), allocate=scale_allocate
++        )
++    w2_sf_swizzled = swizzle_block_scale(
++        w2_grid.view(torch.float8_e8m0fnu), allocate=scale_allocate
++    )
+ 
+     return PreparedW8A8MXFP8Weights(
+         w13_values=w13_values,
+diff --git a/flashinfer/experimental/b12x/moe/fused_moe/_impl.py b/flashinfer/experimental/b12x/moe/fused_moe/_impl.py
+index cd5d4e615..4469758b4 100644
+--- a/flashinfer/experimental/b12x/moe/fused_moe/_impl.py
++++ b/flashinfer/experimental/b12x/moe/fused_moe/_impl.py
+@@ -9342,6 +9342,8 @@ def _prepare_w8a8_from_mxfp8_source(
+     num_experts: int,
+     hidden_size: int,
+     intermediate_size: int,
++    allocate=None,
++    scale_allocate=None,
+ ):
+     """Prepare MXFP8 experts and resolve their dynamic-launch views.
+ 
+@@ -9393,6 +9395,8 @@ def _prepare_w8a8_from_mxfp8_source(
+         hidden_size=hidden_size,
+         intermediate_size=intermediate_size,
+         activation=activation,
++        allocate=allocate,
++        scale_allocate=scale_allocate,
+     )
+     # Geometry and pointer resolution happen here, once per prepared layer;
+     # the launch path reads launch_views directly.
+@@ -9865,6 +9869,8 @@ def prepare_b12x_fp4_moe_weights(
+             num_experts=plan.num_experts,
+             hidden_size=plan.hidden_size,
+             intermediate_size=plan.intermediate_size,
++            allocate=allocate,
++            scale_allocate=scale_allocate,
+         )
+         representation = _PreparedWeightRepresentation(
+             quant_mode="w8a8_mx",
+diff --git a/tests/experimental/b12x/moe/test_mxfp8_w8a8.py b/tests/experimental/b12x/moe/test_mxfp8_w8a8.py
+index 713c71a25..9f03f0747 100644
+--- a/tests/experimental/b12x/moe/test_mxfp8_w8a8.py
++++ b/tests/experimental/b12x/moe/test_mxfp8_w8a8.py
+@@ -420,6 +420,132 @@ def test_prepare_w8a8_swizzles_non_128_fc1_halves_independently() -> None:
+     )
+ 
+ 
++class _RecordingAllocator:
++    """Allocate through PyTorch and remember the storages it handed out."""
++
++    def __init__(self, pool=None):
++        self.pool = pool
++        self.storages = set()
++
++    def __call__(self, shape, *, dtype, device):
++        if self.pool is None:
++            tensor = torch.empty(tuple(shape), dtype=dtype, device=device)
++        else:
++            with torch.cuda.use_mem_pool(self.pool, device=device):
++                tensor = torch.empty(tuple(shape), dtype=dtype, device=device)
++        self.storages.add(tensor.untyped_storage().data_ptr())
++        return tensor
++
++    def owns(self, tensor: torch.Tensor) -> bool:
++        return tensor.untyped_storage().data_ptr() in self.storages
++
++
++# I=128 swizzles FC1 as one grid; I=96 swizzles the up and gate halves apart.
++@pytest.mark.parametrize("i", [128, 96])
++@pytest.mark.parametrize("activation_scales", [False, True])
++def test_prepare_w8a8_places_created_tensors_in_caller_allocations(
++    i: int, activation_scales: bool
++) -> None:
++    """Caller allocators own every tensor preparation creates, byte-identically."""
++    from b12x.moe._shared.kernels.w8a8 import prepare_w8a8_mxfp8_weights
++
++    experts, k = 2, 256
++    generator = torch.Generator(device="cpu").manual_seed(13)
++    w13 = _finite_e4m3_bytes((experts, 2 * i, k), generator)
++    w2 = _finite_e4m3_bytes((experts, k, i), generator)
++    kwargs = dict(
++        w13_values=w13,
++        w13_scale=torch.stack(
++            [_finite_ue8m0_grid(2 * i, k // _SF_BLOCK).roll(e) for e in range(experts)]
++        ),
++        w13_scale_2=torch.tensor([2.0, 4.0]),
++        w2_values=w2,
++        w2_scale=torch.stack(
++            [_finite_ue8m0_grid(k, i // _SF_BLOCK).roll(e) for e in range(experts)]
++        ),
++        w2_scale_2=torch.tensor([8.0, 16.0]),
++        num_experts=experts,
++        hidden_size=k,
++        intermediate_size=i,
++    )
++    if activation_scales:
++        kwargs.update(a1_gscale=torch.tensor([0.5, 1.0]), a2_gscale=torch.tensor([2.0, 4.0]))
++
++    default = prepare_w8a8_mxfp8_weights(**kwargs)
++    allocate, scale_allocate = _RecordingAllocator(), _RecordingAllocator()
++    routed = prepare_w8a8_mxfp8_weights(
++        **kwargs, allocate=allocate, scale_allocate=scale_allocate
++    )
++
++    for name in ("w13_sf_swizzled", "w2_sf_swizzled"):
++        assert torch.equal(getattr(routed, name), getattr(default, name)), name
++        assert scale_allocate.owns(getattr(routed, name)), name
++    for name in ("w13_alpha", "w2_alpha"):
++        assert torch.equal(getattr(routed, name), getattr(default, name)), name
++        assert allocate.owns(getattr(routed, name)), name
++    assert routed.w13_values.untyped_storage().data_ptr() == w13.untyped_storage().data_ptr()
++    assert routed.w2_values.untyped_storage().data_ptr() == w2.untyped_storage().data_ptr()
++
++
++def test_w8a8_prepare_weights_leaves_nothing_in_the_ambient_pool() -> None:
++    """Preparation inside a temporary pool keeps only caller-allocated tensors.
++
++    A caller that prepares experts inside a short-lived CUDA pool and passes a
++    long-lived ``allocate`` must find that pool empty afterwards while the
++    prepared experts are still alive; any tensor the preparation created
++    outside ``allocate`` would still occupy a block in the temporary pool.
++    """
++    import gc
++
++    device = require_b12x()
++    from b12x.moe import fused_moe
++
++    experts, k, i = 4, 256, 128
++    w13, w13_scale, w2, w2_scale = _checkpoint(experts, k, i, device)
++    plan = fused_moe.plan_weights(
++        source=fused_moe.PackedSource(
++            format=fused_moe.PackedSourceFormat.MXFP8_E8M0_K32,
++            w13_layout=fused_moe.W13Layout.W13,
++        ),
++        activation=fused_moe.ActivationSpec(
++            mode=fused_moe.ActivationMode.A8,
++            nonlinearity="silu",
++            io_dtype=torch.bfloat16,
++        ),
++        geometry=fused_moe.MoEGeometry(
++            num_experts=experts, hidden_size=k, intermediate_size=i
++        ),
++    )
++    weights = fused_moe.PackedWeights(
++        w13=w13,
++        w2=w2,
++        w13_block_scales=w13_scale,
++        w2_block_scales=w2_scale,
++        w13_global_scales=torch.linspace(0.25, 0.75, experts, device=device),
++        w2_global_scales=torch.linspace(1.5, 3.0, experts, device=device),
++        input_scale=torch.linspace(0.5, 2.0, experts, device=device),
++        intermediate_scale=torch.linspace(4.0, 6.0, experts, device=device),
++        immutable_input_scales=True,
++    )
++    owner = _RecordingAllocator(torch.cuda.MemPool())
++    transient = torch.cuda.MemPool()
++    with torch.cuda.use_mem_pool(transient, device=device):
++        prepared = fused_moe.prepare_weights(plan=plan, weights=weights, allocate=owner)
++    torch.cuda.synchronize(device)
++    gc.collect()
++
++    live = [
++        (block["address"], block["requested_size"])
++        for segment in torch.cuda.memory_snapshot()
++        if tuple(segment["segment_pool_id"]) == tuple(transient.id)
++        for block in segment["blocks"]
++        if block["state"] != "inactive"
++    ]
++    assert prepared is not None
++    assert owner.storages
++    assert not live, f"preparation left {len(live)} allocation(s) in the temporary pool: {live}"
++
++
+ def test_prepare_w8a8_accepts_float8_payload_and_scale_storage() -> None:
+     """Float8 payload and scale storage dtypes are accepted as byte views."""
+     from b12x.moe._shared.kernels.w8a8 import prepare_w8a8_mxfp8_weights

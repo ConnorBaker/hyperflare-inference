@@ -1,24 +1,5 @@
 {
   "nodes": {
-    "flashinfer": {
-      "flake": false,
-      "locked": {
-        "lastModified": 1796512661,
-        "narHash": "sha256-WTXbNOzQTcNIdcqX8VefvJr1vX0Z3zpuAN6Awy1BYxU=",
-        "ref": "HEAD",
-        "rev": "d7013292938f0a2c4276254346e11776106613b3",
-        "revCount": 6132,
-        "submodules": true,
-        "type": "git",
-        "url": "https://github.com/local-inference-lab/flashinfer.git"
-      },
-      "original": {
-        "rev": "d7013292938f0a2c4276254346e11776106613b3",
-        "submodules": true,
-        "type": "git",
-        "url": "https://github.com/local-inference-lab/flashinfer.git"
-      }
-    },
     "nixpkgs": {
       "locked": {
         "lastModified": 1796154360,
@@ -54,7 +35,6 @@
     },
     "root": {
       "inputs": {
-        "flashinfer": "flashinfer",
         "nixpkgs": "nixpkgs",
         "recipes": "recipes"
       }
