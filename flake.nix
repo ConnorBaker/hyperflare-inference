@@ -4,7 +4,7 @@
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/master";
     recipes = {
-      url = "github:local-inference-lab/hyperflare-recipes/d9800e9cef88856d78f84ab4ef0b371af951c47c";
+      url = "github:local-inference-lab/hyperflare-recipes/39ff07f240db157bc977f446df94664d4184adf8";
       flake = false;
     };
   };

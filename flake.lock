@@ -19,17 +19,17 @@
     "recipes": {
       "flake": false,
       "locked": {
-        "lastModified": 1797522267,
-        "narHash": "sha256-hdUyLbANFRrA5ZrZDl2+QLXADhK/w4Kxwxue6kgkBhY=",
+        "lastModified": 1797639345,
+        "narHash": "sha256-uFllGWLr7Z6TlevSov1AwbtN9e7BVrvrhsVjs6ri3TQ=",
         "owner": "local-inference-lab",
         "repo": "hyperflare-recipes",
-        "rev": "d9800e9cef88856d78f84ab4ef0b371af951c47c",
+        "rev": "39ff07f240db157bc977f446df94664d4184adf8",
         "type": "github"
       },
       "original": {
         "owner": "local-inference-lab",
         "repo": "hyperflare-recipes",
-        "rev": "d9800e9cef88856d78f84ab4ef0b371af951c47c",
+        "rev": "39ff07f240db157bc977f446df94664d4184adf8",
         "type": "github"
       }
     },

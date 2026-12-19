@@ -54,9 +54,9 @@ let
         src = pkgs.fetchFromGitHub {
           owner = "local-inference-lab";
           repo = "flashinfer";
-          rev = "5a4d39edab7bccf42982ec827b770aa4ee09b3a5";
+          rev = "5aaca4232f3403fdaffb1e87e61d164f2a136aff";
           fetchSubmodules = true;
-          hash = "sha256-P1d5oy9+ENWWV7Dr72a5dTxOy9WOzO2TXmrbXIfvnDA=";
+          hash = "sha256-8Z/utFnJjyLbPJeLlPIHP/yXNvh1205tjKSkBYnYnCQ=";
         };
         patches = [ ./flashinfer-w8a8-mxfp8-allocate.patch ];
         dependencies = old.dependencies ++ [
@@ -134,7 +134,7 @@ let
     version = "0.1.0";
     pyproject = true;
     src = recipes;
-    patches = [ ./qwen4-spark-recipes.patch ];
+    patches = [ ./recipes-triton39.patch ];
     postPatch = ''
       substituteInPlace pyproject.toml --replace-fail '"ignition[prepare]"' '"ignition"'
     '';
@@ -155,7 +155,9 @@ pkgs.writeShellApplication {
     inherit (pkgs) cudaPackages;
     testEnv = python.withPackages (ps: [
       recipePackage
+      # The recipes' `test` extra.
       ps.pytest
+      ps.tiktoken
     ]);
   };
   runtimeInputs = [
